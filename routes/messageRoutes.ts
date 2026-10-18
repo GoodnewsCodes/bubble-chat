@@ -12,6 +12,7 @@ import {
   toggleMessagePin,
   shareWorkspaceFile,
   uploadMedia,
+  getChatMedia,
 } from '../controllers/messageController';
 import {
   sendMessageRequest,
@@ -101,6 +102,28 @@ router.post('/share-workspace-file', shareWorkspaceFile);
  */
 // NOTE: /read/:chatId must come BEFORE /:chatId to avoid route collision
 router.route('/read/:chatId').patch(markMessagesRead);
+
+/**
+ * @swagger
+ * /api/v1/message/{chatId}/media:
+ *   get:
+ *     tags: [Messages]
+ *     summary: Get all media shared in a chat (images, videos, files, audio)
+ *     description: Returns a lightweight list of every media message — optimised for the Shared Files panel. Does NOT load full message history.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: chatId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Array of media message summaries.
+ */
+// NOTE: /:chatId/media must come BEFORE /:chatId to avoid route collision
+router.route('/:chatId/media').get(getChatMedia);
 
 /**
  * @swagger

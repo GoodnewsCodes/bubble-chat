@@ -800,6 +800,69 @@ export const markAsRead = async (req: AuthRequest, res: Response): Promise<void>
   }
 };
 
+/**
+ * Get all media (images, videos, files, audio) shared in a chat
+ * GET /api/v1/message/:chatId/media
+ *
+ * Returns a lightweight summary of every message that has a mediaUrl,
+ * grouped-friendly: only the fields needed for the Shared Files panel.
+ * Much cheaper than loading the full message history.
+ */
+export const getChatMedia = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { chatId } = req.params;
+    const convo = await Conversation.findById(chatId).select('users').lean();
+    if (!convo) {
+      res.status(404).json({ message: 'Conversation not found' });
+      return;
+    }
+    if (!convo.users.some((u: any) => String(u) === String(req.user._id))) {
+      res.status(403).json({ message: 'Forbidden: You are not a participant' });
+      return;
+    }
+
+    // Fetch only messages that carry a media asset; exclude soft-deleted ones.
+    const mediaMessages = await Message.find({
+      chat: chatId,
+      mediaUrl: { $exists: true, $ne: null },
+      message_type: { $in: ['image', 'video', 'voice', 'file', 'audio'] },
+      deletedFor: { $ne: req.user._id },
+      is_announcement: { $ne: true },
+    })
+      .select('_id message_type mediaUrl mediaType fileSize media_metadata content sender createdAt')
+      .populate('sender', 'full_name username')
+      .sort({ createdAt: -1 }) // newest-first; frontend can reverse if needed
+      .limit(500)               // hard cap — a chat with 500 files is extremely rare
+      .lean();
+
+    // Shape into a minimal DTO — only what the Shared Files panel needs.
+    const result = mediaMessages.map((m: any) => ({
+      _id: String(m._id),
+      id: String(m._id),
+      message_type: m.message_type,
+      mediaUrl: m.mediaUrl,
+      mediaType: m.mediaType || m.message_type,
+      fileSize: m.fileSize || null,
+      media_metadata: m.media_metadata || null,
+      // File name: prefer explicit metadata, fall back to URL basename
+      fileName: m.media_metadata?.original_name
+        || m.media_metadata?.file_name
+        || m.content
+        || null,
+      mimeType: m.media_metadata?.mime_type || null,
+      duration: m.media_metadata?.duration || null,
+      sender: m.sender
+        ? { full_name: (m.sender as any).full_name || (m.sender as any).username || null }
+        : null,
+      createdAt: m.createdAt,
+    }));
+
+    res.status(200).json(result);
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 // ─── Aliases & Wrappers for Routes ────────────────────────────────────────────
 
 export const updateMessage = editMessage;
