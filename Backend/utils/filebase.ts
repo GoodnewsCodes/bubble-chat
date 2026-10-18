@@ -1,4 +1,4 @@
-import { S3Client, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import * as fs from 'fs';
@@ -20,35 +20,48 @@ try {
   // Vercel / read-only filesystem — uploads go to S3 anyway
 }
 
+// ─── CONFIGURATION & TYPES ───────────────────────────────────────────────────
+
 export interface BucketCredentials {
   accessKeyId: string;
   secretAccessKey: string;
 }
 
 export interface BucketConfig {
-  primaryBucket: string;
+  activeBuckets: string[];
   fallbackBuckets: string[];
   allBuckets: string[];
   bucketCredentials: Record<string, BucketCredentials>;
+  bucketWeights: Record<string, number>;
+  primaryBucket: string;
+  strategy: 'round-robin' | 'least-in-flight' | 'weighted' | 'random';
 }
 
 /**
  * Parses configured storage buckets and per-bucket credentials.
  * Supports:
- * 1. Single account (all buckets share FILEBASE_ACCESS_KEY & FILEBASE_SECRET_KEY)
- * 2. Multi-account inline: FILEBASE_FALLBACK_BUCKETS="old_bucket:access_key:secret_key,other_bucket"
- * 3. Multi-account JSON: FILEBASE_BUCKET_CREDENTIALS='{"old_bucket": {"accessKey": "...", "secretKey": "..."}}'
- * 4. Multi-account Env Vars: FILEBASE_ACCESS_KEY_MY_BUCKET=... & FILEBASE_SECRET_KEY_MY_BUCKET=...
+ * 1. Single or comma-separated active buckets: FILEBASE_BUCKET="bubblle-20,bubblle-21" or FILEBASE_BUCKETS="..."
+ * 2. Fallback read-only buckets: FILEBASE_FALLBACK_BUCKETS="bubblle-19,old-bucket"
+ * 3. Inline per-bucket credentials & weights: "bucket-name:accessKey:secretKey" or "bucket-name:weight=2"
+ * 4. Multi-account JSON: FILEBASE_BUCKET_CREDENTIALS='{"old-bucket": {"accessKey": "...", "secretKey": "..."}}'
+ * 5. Environment variables: FILEBASE_ACCESS_KEY_MY_BUCKET=...
  */
 export const getBucketConfig = (): BucketConfig => {
   const defaultAccessKey = (process.env.FILEBASE_ACCESS_KEY || '').trim();
   const defaultSecretKey = (process.env.FILEBASE_SECRET_KEY || '').trim();
 
-  const rawBucketEnv = (process.env.FILEBASE_BUCKET || '').trim();
-  const rawFallbackEnv = (process.env.FILEBASE_FALLBACK_BUCKETS || '').trim();
+  const rawActiveEnv = (process.env.FILEBASE_BUCKETS || process.env.FILEBASE_BUCKET || '').trim();
+  const rawFallbackEnv = (process.env.FILEBASE_FALLBACK_BUCKETS || process.env.FILEBASE_FALLBACK_BUCKET || '').trim();
   const rawCredentialsEnv = (process.env.FILEBASE_BUCKET_CREDENTIALS || '').trim();
+  const rawStrategy = (process.env.FILEBASE_LB_STRATEGY || 'round-robin').toLowerCase().trim();
+
+  const strategy: BucketConfig['strategy'] =
+    rawStrategy === 'least-in-flight' || rawStrategy === 'weighted' || rawStrategy === 'random'
+      ? rawStrategy
+      : 'round-robin';
 
   const bucketCredentials: Record<string, BucketCredentials> = {};
+  const bucketWeights: Record<string, number> = {};
 
   // Parse JSON credentials if provided
   if (rawCredentialsEnv) {
@@ -58,8 +71,12 @@ export const getBucketConfig = (): BucketConfig => {
         if (creds && typeof creds === 'object') {
           const acc = (creds as any).accessKey || (creds as any).accessKeyId;
           const sec = (creds as any).secretKey || (creds as any).secretAccessKey;
+          const weight = (creds as any).weight;
           if (acc && sec) {
             bucketCredentials[bName.trim()] = { accessKeyId: String(acc).trim(), secretAccessKey: String(sec).trim() };
+          }
+          if (typeof weight === 'number' && weight > 0) {
+            bucketWeights[bName.trim()] = weight;
           }
         }
       }
@@ -69,10 +86,20 @@ export const getBucketConfig = (): BucketConfig => {
   }
 
   const parseBucketSpec = (spec: string): string => {
-    const trimmed = spec.trim();
+    let trimmed = spec.trim();
     if (!trimmed) return '';
 
-    // Check for inline bucket:accessKey:secretKey format
+    // Check for inline weight: bucket:weight=2
+    if (trimmed.includes(':weight=')) {
+      const [namePart, weightPart] = trimmed.split(':weight=');
+      trimmed = namePart.trim();
+      const parsedWeight = parseInt(weightPart, 10);
+      if (!isNaN(parsedWeight) && parsedWeight > 0) {
+        bucketWeights[trimmed] = parsedWeight;
+      }
+    }
+
+    // Check for inline credentials: bucket:accessKey:secretKey
     const parts = trimmed.split(':');
     if (parts.length >= 3) {
       const bName = parts[0].trim();
@@ -87,24 +114,29 @@ export const getBucketConfig = (): BucketConfig => {
     return trimmed;
   };
 
-  const bucketListFromMain = rawBucketEnv
-    ? rawBucketEnv.split(',').map(parseBucketSpec).filter(Boolean)
+  const activeBuckets = rawActiveEnv
+    ? rawActiveEnv.split(',').map(parseBucketSpec).filter(Boolean)
     : [];
-  const bucketListFromFallback = rawFallbackEnv
+
+  const fallbackBuckets = rawFallbackEnv
     ? rawFallbackEnv.split(',').map(parseBucketSpec).filter(Boolean)
     : [];
 
-  const combined = [...bucketListFromMain, ...bucketListFromFallback];
+  const combined = [...activeBuckets, ...fallbackBuckets];
   if (combined.length === 0) {
-    combined.push('bubblle-19');
+    combined.push('bubblle-20');
   }
 
   const allBuckets = Array.from(new Set(combined));
-  const primaryBucket = allBuckets[0];
-  const fallbackBuckets = allBuckets.slice(1);
+  const resolvedActive = activeBuckets.length > 0 ? Array.from(new Set(activeBuckets)) : [allBuckets[0]];
+  const resolvedFallback = allBuckets.filter(b => !resolvedActive.includes(b));
+  const primaryBucket = resolvedActive[0] || allBuckets[0];
 
-  // For any bucket without custom credentials, check environment or use primary default
+  // Resolve credentials for all buckets
   for (const bName of allBuckets) {
+    if (!bucketWeights[bName]) {
+      bucketWeights[bName] = 1;
+    }
     if (!bucketCredentials[bName]) {
       const envKeySuffix = bName.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase();
       const envAccess = process.env[`FILEBASE_ACCESS_KEY_${envKeySuffix}`]?.trim();
@@ -118,7 +150,15 @@ export const getBucketConfig = (): BucketConfig => {
     }
   }
 
-  return { primaryBucket, fallbackBuckets, allBuckets, bucketCredentials };
+  return {
+    activeBuckets: resolvedActive,
+    fallbackBuckets: resolvedFallback,
+    allBuckets,
+    bucketCredentials,
+    bucketWeights,
+    primaryBucket,
+    strategy,
+  };
 };
 
 export const getBucket = (): string => getBucketConfig().primaryBucket;
@@ -155,8 +195,137 @@ export const getS3ClientForBucket = (bucketName?: string): S3Client => {
 export const getS3Client = (): S3Client => getS3ClientForBucket();
 export const s3Client = getS3Client();
 
+// ─── CIRCUIT BREAKER & BUCKET LOAD BALANCER ─────────────────────────────────
+
+interface BucketHealth {
+  consecutiveFailures: number;
+  lastFailureTime: number;
+  circuitOpen: boolean;
+  activeUploads: number;
+}
+
+class BucketLoadBalancer {
+  private healthMap = new Map<string, BucketHealth>();
+  private roundRobinIndex = 0;
+  private readonly FAILURE_THRESHOLD = 3;
+  private readonly CIRCUIT_COOLDOWN_MS = 30 * 1000; // 30 seconds
+
+  private getHealth(bucket: string): BucketHealth {
+    let health = this.healthMap.get(bucket);
+    if (!health) {
+      health = {
+        consecutiveFailures: 0,
+        lastFailureTime: 0,
+        circuitOpen: false,
+        activeUploads: 0,
+      };
+      this.healthMap.set(bucket, health);
+    }
+    return health;
+  }
+
+  public isHealthy(bucket: string): boolean {
+    const health = this.getHealth(bucket);
+    if (!health.circuitOpen) return true;
+
+    // Check if cooldown window has elapsed (half-open state: allow trial)
+    if (Date.now() - health.lastFailureTime > this.CIRCUIT_COOLDOWN_MS) {
+      health.circuitOpen = false;
+      health.consecutiveFailures = 0;
+      return true;
+    }
+    return false;
+  }
+
+  public recordUploadStart(bucket: string): void {
+    const health = this.getHealth(bucket);
+    health.activeUploads++;
+  }
+
+  public recordUploadSuccess(bucket: string): void {
+    const health = this.getHealth(bucket);
+    health.activeUploads = Math.max(0, health.activeUploads - 1);
+    health.consecutiveFailures = 0;
+    health.circuitOpen = false;
+  }
+
+  public recordUploadFailure(bucket: string, error?: any): void {
+    const health = this.getHealth(bucket);
+    health.activeUploads = Math.max(0, health.activeUploads - 1);
+    health.consecutiveFailures++;
+    health.lastFailureTime = Date.now();
+
+    const isFatalOrQuota =
+      error?.name === 'AccessDenied' ||
+      error?.name === 'QuotaExceeded' ||
+      error?.$metadata?.httpStatusCode === 403 ||
+      error?.$metadata?.httpStatusCode === 429 ||
+      health.consecutiveFailures >= this.FAILURE_THRESHOLD;
+
+    if (isFatalOrQuota) {
+      health.circuitOpen = true;
+      console.warn(
+        `⚠️ [BucketLoadBalancer] Circuit tripped for bucket "${bucket}" (${health.consecutiveFailures} consecutive failures). Isolated for 30s.`
+      );
+    }
+  }
+
+  /**
+   * Selects an ordered list of candidate buckets for an upload.
+   * The first bucket is selected by the configured strategy (round-robin, least-in-flight, etc.).
+   * Any remaining buckets serve as in-flight automatic failovers.
+   */
+  public selectUploadCandidates(): string[] {
+    const { activeBuckets, strategy, bucketWeights } = getBucketConfig();
+    if (activeBuckets.length <= 1) return [...activeBuckets];
+
+    const healthyBuckets = activeBuckets.filter(b => this.isHealthy(b));
+    const pool = healthyBuckets.length > 0 ? healthyBuckets : activeBuckets;
+
+    let chosenBucket: string;
+
+    switch (strategy) {
+      case 'least-in-flight': {
+        chosenBucket = pool.reduce((best, curr) => {
+          const bestHealth = this.getHealth(best);
+          const currHealth = this.getHealth(curr);
+          return currHealth.activeUploads < bestHealth.activeUploads ? curr : best;
+        }, pool[0]);
+        break;
+      }
+
+      case 'weighted': {
+        const expanded: string[] = [];
+        for (const b of pool) {
+          const w = bucketWeights[b] || 1;
+          for (let i = 0; i < w; i++) expanded.push(b);
+        }
+        const idx = (this.roundRobinIndex++) % expanded.length;
+        chosenBucket = expanded[idx];
+        break;
+      }
+
+      case 'random': {
+        chosenBucket = pool[Math.floor(Math.random() * pool.length)];
+        break;
+      }
+
+      case 'round-robin':
+      default: {
+        const idx = (this.roundRobinIndex++) % pool.length;
+        chosenBucket = pool[idx];
+        break;
+      }
+    }
+
+    // Return chosen bucket first, followed by other pool members as automatic failovers
+    return [chosenBucket, ...activeBuckets.filter(b => b !== chosenBucket)];
+  }
+}
+
+export const bucketLoadBalancer = new BucketLoadBalancer();
+
 // ─── HIGH PERFORMANCE BUCKET RESOLUTION & CACHING ────────────────────────────
-// In-memory key-to-bucket cache (prevents redundant S3 probe calls)
 const memoryBucketCache = new Map<string, { bucket: string; expiresAt: number }>();
 const MEMORY_CACHE_MAX_SIZE = 10000;
 const MEMORY_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
@@ -197,7 +366,7 @@ export const setCachedBucket = async (key: string, bucket: string): Promise<void
   setMemoryBucket(key, bucket);
   try {
     const { setCache } = await import('./redis');
-    await setCache(`media:bucket:${key}`, bucket, 604800);
+    await setCache(`media:bucket:${key}`, bucket, 604800); // 7 days TTL
   } catch {
     // Redis unavailable / optional
   }
@@ -315,38 +484,35 @@ const saveFileLocally = async (
   return { url: relativeUrl, key: relativeUrl };
 };
 
+// ─── LOAD-BALANCED UPLOAD ────────────────────────────────────────────────────
+
 /**
- * Upload a file stream or buffer to Filebase.
- * Uses the primary bucket by default.
- * If the primary bucket is full or errors, seamlessly falls back to standby buckets.
- * Returns { url, key, bucket }.
+ * Upload a file stream or buffer to Filebase using the Bucket Load Balancer.
+ * Distributes writes across active buckets via Round-Robin or configured strategy.
+ * If the selected bucket errors or hits quota limits, the circuit breaker trips
+ * and the upload automatically retries against the next healthy bucket in the pool.
  */
 export const uploadToFilebase = async (
   fileData: Buffer | fs.ReadStream,
   fileKey: string,
   contentType: string
 ): Promise<{ url: string; key: string; bucket?: string }> => {
-  const { primaryBucket, allBuckets, bucketCredentials } = getBucketConfig();
-  const primaryCreds = bucketCredentials[primaryBucket];
+  const config = getBucketConfig();
   const bypassFilebase = process.env.BYPASS_FILEBASE === 'true';
 
-  if (bypassFilebase || !primaryCreds?.accessKeyId || !primaryCreds?.secretAccessKey || !primaryBucket) {
-    if (!bypassFilebase && (!primaryCreds?.accessKeyId || !primaryCreds?.secretAccessKey || !primaryBucket)) {
-      const missing: string[] = [];
-      if (!primaryCreds?.accessKeyId) missing.push('FILEBASE_ACCESS_KEY');
-      if (!primaryCreds?.secretAccessKey) missing.push('FILEBASE_SECRET_KEY');
-      if (!primaryBucket) missing.push('FILEBASE_BUCKET');
-      console.warn(`⚠️ [Filebase] Missing required storage credentials (${missing.join(', ')}). Falling back to local storage.`);
-    }
+  if (bypassFilebase || config.activeBuckets.length === 0) {
     return saveFileLocally(fileData, fileKey);
   }
 
+  // Get prioritized list of upload target buckets (selected strategy first, then failover standbys)
+  const candidateBuckets = bucketLoadBalancer.selectUploadCandidates();
   let lastError: any = null;
 
-  // Try buckets in priority order (primary first, then fallback buckets if quota reached)
-  for (let i = 0; i < allBuckets.length; i++) {
-    const targetBucket = allBuckets[i];
+  for (let i = 0; i < candidateBuckets.length; i++) {
+    const targetBucket = candidateBuckets[i];
     const client = getS3ClientForBucket(targetBucket);
+
+    bucketLoadBalancer.recordUploadStart(targetBucket);
 
     try {
       let bodyData = fileData;
@@ -370,22 +536,28 @@ export const uploadToFilebase = async (
 
       await upload.done();
 
-      // Remember where this file is stored for instant retrieval
+      bucketLoadBalancer.recordUploadSuccess(targetBucket);
       setCachedBucket(fileKey, targetBucket).catch(() => {});
 
       if (i > 0) {
-        console.warn(`ℹ️ [Filebase] Upload to primary bucket failed; successfully stored in fallback bucket: "${targetBucket}"`);
+        console.info(
+          `ℹ️ [BucketLoadBalancer] Upload succeeded on failover bucket: "${targetBucket}" (after failure on primary selection).`
+        );
       }
 
+      // Always return path-style URL so the exact storage bucket is permanently encoded
       const url = `https://s3.filebase.com/${targetBucket}/${fileKey}`;
       return { url, key: fileKey, bucket: targetBucket };
     } catch (error: any) {
       lastError = error;
-      console.warn(`⚠️ [Filebase] S3 upload to bucket "${targetBucket}" failed:`, error?.message || error);
+      bucketLoadBalancer.recordUploadFailure(targetBucket, error);
+      console.warn(
+        `⚠️ [BucketLoadBalancer] Upload to bucket "${targetBucket}" failed (${error?.message || error}). Trying next bucket in pool...`
+      );
     }
   }
 
-  // If all S3 buckets fail, fall back to local storage so user flow is uninterrupted
+  // If all active buckets fail, fall back to local storage so user flow is uninterrupted
   console.warn('⚠️ [Filebase] All configured S3 buckets failed, falling back to local storage:', lastError);
   if (fileData instanceof fs.ReadStream) {
     const filePath = (fileData as any).path;
@@ -397,9 +569,11 @@ export const uploadToFilebase = async (
   return saveFileLocally(fileData, fileKey);
 };
 
+// ─── PRESIGNED MEDIA URLS ────────────────────────────────────────────────────
+
 /**
  * Generate a short-lived (1 hour) presigned URL for accessing a private Filebase object.
- * Uses the bucket's matching credentials and S3 client.
+ * Automatically resolves the correct storage bucket and client credentials.
  */
 export const getSignedMediaUrl = async (keyOrUrl: string, downloadName?: string): Promise<string> => {
   if (keyOrUrl.startsWith('http') && !keyOrUrl.includes('filebase.com')) {
@@ -410,14 +584,14 @@ export const getSignedMediaUrl = async (keyOrUrl: string, downloadName?: string)
   const command = new GetObjectCommand({
     Bucket: bucket,
     Key: key,
-    ...(downloadName && { ResponseContentDisposition: `attachment; filename="${downloadName}"` })
+    ...(downloadName && { ResponseContentDisposition: `attachment; filename="${downloadName}"` }),
   });
   return await getSignedUrl(client, command, { expiresIn: 3600 });
 };
 
 /**
  * Cached variant of getSignedMediaUrl for hot read paths (avatars, profile images).
- * Presigning is cached in Redis for 50 minutes to eliminate latency and preserve browser cache.
+ * Presigning is cached in Redis for 50 minutes to preserve browser cache and eliminate latency.
  */
 export const getSignedMediaUrlCached = async (keyOrUrl: string): Promise<string> => {
   if (keyOrUrl.startsWith('http') && !keyOrUrl.includes('filebase.com')) {
@@ -437,9 +611,11 @@ export const getSignedMediaUrlCached = async (keyOrUrl: string): Promise<string>
   }
 };
 
+// ─── STREAMING & PROXYING ────────────────────────────────────────────────────
+
 /**
  * Streams a Filebase object directly to the client response with proper cross-origin headers.
- * Resolves across primary and fallback buckets with correct per-bucket credentials.
+ * Supports Range headers for smooth audio and video streaming on mobile & desktop browsers.
  */
 export const streamS3Object = async (
   keyOrUrl: string,
@@ -477,7 +653,7 @@ export const streamS3Object = async (
   // Try the resolved bucket first, then remaining fallback buckets
   const candidateBuckets = [
     resolvedBucket,
-    ...allBuckets.filter(b => b !== resolvedBucket)
+    ...allBuckets.filter(b => b !== resolvedBucket),
   ];
 
   let lastError: any = null;
@@ -491,7 +667,7 @@ export const streamS3Object = async (
         Bucket: currentBucket,
         Key: key,
         ...(range && { Range: range }),
-        ...(downloadName && { ResponseContentDisposition: `attachment; filename="${downloadName}"` })
+        ...(downloadName && { ResponseContentDisposition: `attachment; filename="${downloadName}"` }),
       });
 
       const response = await client.send(command);
@@ -532,6 +708,7 @@ export const streamS3Object = async (
       lastError = error;
       const isNotFound =
         error.name === 'NoSuchKey' ||
+        error.name === 'NoSuchBucket' ||
         error.name === 'NotFound' ||
         error.$metadata?.httpStatusCode === 404;
 
@@ -544,6 +721,7 @@ export const streamS3Object = async (
   console.error(`[Filebase] Streaming error for key: ${key}`, lastError);
   if (
     lastError?.name === 'NoSuchKey' ||
+    lastError?.name === 'NoSuchBucket' ||
     lastError?.name === 'NotFound' ||
     lastError?.$metadata?.httpStatusCode === 404
   ) {
@@ -552,6 +730,8 @@ export const streamS3Object = async (
     res.status(500).json({ message: 'Error streaming file: ' + (lastError?.message || 'Unknown error') });
   }
 };
+
+// ─── DELETION & DOWNLOAD HELPERS ─────────────────────────────────────────────
 
 /**
  * Delete an object across Filebase buckets with their respective credentials.
@@ -586,7 +766,7 @@ export const downloadS3ObjectToTempFile = async (keyOrUrl: string): Promise<stri
 
   const candidateBuckets = [
     resolvedBucket,
-    ...allBuckets.filter(b => b !== resolvedBucket)
+    ...allBuckets.filter(b => b !== resolvedBucket),
   ];
 
   let lastError: any = null;

@@ -9,7 +9,7 @@ import {
   EncodedFileType,
   S3Upload,
 } from 'livekit-server-sdk';
-import { s3Client, extractKeyFromUrl } from './filebase';
+import { s3Client, extractKeyFromUrl, downloadS3ObjectToTempFile } from './filebase';
 import { transcribeAudio } from './whisperService';
 
 const BUCKET = process.env.FILEBASE_BUCKET as string;
@@ -103,25 +103,9 @@ export const stopRoomAudioEgress = async (egressId?: string): Promise<void> => {
   }
 };
 
-/** Download a Filebase/S3 object to a temp file and return the local path. */
+/** Download a Filebase/S3 object to a temp file across balanced buckets. */
 const downloadToTempFile = async (keyOrUrl: string): Promise<string> => {
-  const key = keyOrUrl.startsWith('http') ? extractKeyFromUrl(keyOrUrl) : keyOrUrl;
-  const ext = path.extname(key) || '.ogg';
-  const tmpPath = path.join(os.tmpdir(), `egress-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
-
-  const command = new GetObjectCommand({ Bucket: BUCKET, Key: key });
-  const response = await s3Client.send(command);
-  const body = response.Body as Readable;
-
-  await new Promise<void>((resolve, reject) => {
-    const out = fs.createWriteStream(tmpPath);
-    body.pipe(out);
-    body.on('error', reject);
-    out.on('error', reject);
-    out.on('finish', () => resolve());
-  });
-
-  return tmpPath;
+  return await downloadS3ObjectToTempFile(keyOrUrl);
 };
 
 /**

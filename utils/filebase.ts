@@ -1,14 +1,15 @@
-import { S3Client, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { Response } from 'express';
 import { Readable } from 'stream';
 import dotenv from 'dotenv';
 dotenv.config();
 
-const uploadsDir = process.env.VERCEL
+export const uploadsDir = process.env.VERCEL
   ? path.join('/tmp', 'uploads')
   : path.join(__dirname, '..', 'uploads');
 try {
@@ -19,118 +20,453 @@ try {
   // Vercel / read-only filesystem — uploads go to S3 anyway
 }
 
+// ─── CONFIGURATION & TYPES ───────────────────────────────────────────────────
 
-const BUCKET = process.env.FILEBASE_BUCKET as string;
+export interface BucketCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+}
 
-export const s3Client = new S3Client({
-  endpoint: 'https://s3.filebase.com',
-  region: 'us-east-1',
-  credentials: {
-    accessKeyId: process.env.FILEBASE_ACCESS_KEY as string,
-    secretAccessKey: process.env.FILEBASE_SECRET_KEY as string,
-  },
-  forcePathStyle: true, // Required for Filebase/S3-compatible
-});
-
-// ── Fallback (previous) bucket ───────────────────────────────────────────────
-// After a bucket switch, files uploaded earlier still live in the old bucket. When
-// FILEBASE_FALLBACK_* is configured, reads look in the current bucket first and fall back
-// to the old one. Writes ALWAYS go to the current bucket.
-const FALLBACK_BUCKET = process.env.FILEBASE_FALLBACK_BUCKET || '';
-export const fallbackS3Client: S3Client | null =
-  FALLBACK_BUCKET && process.env.FILEBASE_FALLBACK_ACCESS_KEY && process.env.FILEBASE_FALLBACK_SECRET_KEY
-    ? new S3Client({
-        endpoint: 'https://s3.filebase.com',
-        region: 'us-east-1',
-        credentials: {
-          accessKeyId: process.env.FILEBASE_FALLBACK_ACCESS_KEY,
-          secretAccessKey: process.env.FILEBASE_FALLBACK_SECRET_KEY,
-        },
-        forcePathStyle: true,
-      })
-    : null;
-
-interface StorageTarget { client: S3Client; bucket: string }
-const primaryTarget = (): StorageTarget => ({ client: s3Client, bucket: BUCKET });
-const fallbackTarget = (): StorageTarget | null =>
-  fallbackS3Client ? { client: fallbackS3Client, bucket: FALLBACK_BUCKET } : null;
-
-const isMissingObject = (err: any): boolean =>
-  err?.name === 'NoSuchKey' || err?.name === 'NoSuchBucket' || err?.name === 'NotFound' || err?.$metadata?.httpStatusCode === 404 ||
-  err?.name === 'AccessDenied' || err?.$metadata?.httpStatusCode === 403;
-
-// Legacy URLs name their bucket, so we can route them straight to the right one.
-const urlNamesFallbackBucket = (url: string): boolean => {
-  if (!FALLBACK_BUCKET || !url.startsWith('http')) return false;
-  try {
-    const u = new URL(url);
-    return u.hostname.startsWith(`${FALLBACK_BUCKET}.`) || u.pathname.replace(/^\//, '').startsWith(`${FALLBACK_BUCKET}/`);
-  } catch { return false; }
-};
-
-// Which bucket holds this key? Remembered briefly so presigning stays cheap.
-const locationCache = new Map<string, { fallback: boolean; at: number }>();
-const LOCATION_TTL_MS = 10 * 60 * 1000;
-const resolveTarget = async (key: string, hintFallback: boolean): Promise<StorageTarget> => {
-  const fb = fallbackTarget();
-  if (!fb) return primaryTarget();
-  if (hintFallback) return fb;
-  const hit = locationCache.get(key);
-  if (hit && Date.now() - hit.at < LOCATION_TTL_MS) return hit.fallback ? fb : primaryTarget();
-  try {
-    await s3Client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
-    locationCache.set(key, { fallback: false, at: Date.now() });
-    return primaryTarget();
-  } catch (err: any) {
-    if (!isMissingObject(err)) return primaryTarget(); // transient — don't cache a wrong answer
-    try {
-      await fb.client.send(new HeadObjectCommand({ Bucket: fb.bucket, Key: key }));
-      locationCache.set(key, { fallback: true, at: Date.now() });
-      return fb;
-    } catch {
-      return primaryTarget();
-    }
-  }
-};
-
-// Header-safe download names: no quotes / CR / LF / path separators.
-const safeDownloadName = (name?: string): string | undefined => {
-  if (!name) return undefined;
-  const cleaned = name.replace(/[\u0000-\u001f\u007f"\\/]+/g, '_').trim().slice(0, 200);
-  return cleaned || undefined;
-};
-const contentDisposition = (name: string): string =>
-  `attachment; filename="${name.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+export interface BucketConfig {
+  activeBuckets: string[];
+  fallbackBuckets: string[];
+  allBuckets: string[];
+  bucketCredentials: Record<string, BucketCredentials>;
+  bucketWeights: Record<string, number>;
+  primaryBucket: string;
+  strategy: 'round-robin' | 'least-in-flight' | 'weighted' | 'random';
+}
 
 /**
- * Extract the storage KEY from a previously stored Filebase URL.
- * Handles both virtual-hosted style (bubblle-19.s3.filebase.com/KEY)
- * and path-style (s3.filebase.com/bubblle-19/KEY).
+ * Parses configured storage buckets and per-bucket credentials.
+ * Supports:
+ * 1. Single or comma-separated active buckets: FILEBASE_BUCKET="bubblle-20,bubblle-21" or FILEBASE_BUCKETS="..."
+ * 2. Fallback read-only buckets: FILEBASE_FALLBACK_BUCKETS="bubblle-19,old-bucket"
+ * 3. Inline per-bucket credentials & weights: "bucket-name:accessKey:secretKey" or "bucket-name:weight=2"
+ * 4. Multi-account JSON: FILEBASE_BUCKET_CREDENTIALS='{"old-bucket": {"accessKey": "...", "secretKey": "..."}}'
+ * 5. Environment variables: FILEBASE_ACCESS_KEY_MY_BUCKET=...
+ */
+export const getBucketConfig = (): BucketConfig => {
+  const defaultAccessKey = (process.env.FILEBASE_ACCESS_KEY || '').trim();
+  const defaultSecretKey = (process.env.FILEBASE_SECRET_KEY || '').trim();
+
+  const rawActiveEnv = (process.env.FILEBASE_BUCKETS || process.env.FILEBASE_BUCKET || '').trim();
+  const rawFallbackEnv = (process.env.FILEBASE_FALLBACK_BUCKETS || process.env.FILEBASE_FALLBACK_BUCKET || '').trim();
+  const rawCredentialsEnv = (process.env.FILEBASE_BUCKET_CREDENTIALS || '').trim();
+  const rawStrategy = (process.env.FILEBASE_LB_STRATEGY || 'round-robin').toLowerCase().trim();
+
+  const strategy: BucketConfig['strategy'] =
+    rawStrategy === 'least-in-flight' || rawStrategy === 'weighted' || rawStrategy === 'random'
+      ? rawStrategy
+      : 'round-robin';
+
+  const bucketCredentials: Record<string, BucketCredentials> = {};
+  const bucketWeights: Record<string, number> = {};
+
+  // Parse JSON credentials if provided
+  if (rawCredentialsEnv) {
+    try {
+      const parsed = JSON.parse(rawCredentialsEnv);
+      for (const [bName, creds] of Object.entries(parsed)) {
+        if (creds && typeof creds === 'object') {
+          const acc = (creds as any).accessKey || (creds as any).accessKeyId;
+          const sec = (creds as any).secretKey || (creds as any).secretAccessKey;
+          const weight = (creds as any).weight;
+          if (acc && sec) {
+            bucketCredentials[bName.trim()] = { accessKeyId: String(acc).trim(), secretAccessKey: String(sec).trim() };
+          }
+          if (typeof weight === 'number' && weight > 0) {
+            bucketWeights[bName.trim()] = weight;
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('⚠️ [Filebase] Failed to parse FILEBASE_BUCKET_CREDENTIALS JSON:', e);
+    }
+  }
+
+  const parseBucketSpec = (spec: string): string => {
+    let trimmed = spec.trim();
+    if (!trimmed) return '';
+
+    // Check for inline weight: bucket:weight=2
+    if (trimmed.includes(':weight=')) {
+      const [namePart, weightPart] = trimmed.split(':weight=');
+      trimmed = namePart.trim();
+      const parsedWeight = parseInt(weightPart, 10);
+      if (!isNaN(parsedWeight) && parsedWeight > 0) {
+        bucketWeights[trimmed] = parsedWeight;
+      }
+    }
+
+    // Check for inline credentials: bucket:accessKey:secretKey
+    const parts = trimmed.split(':');
+    if (parts.length >= 3) {
+      const bName = parts[0].trim();
+      const bAccess = parts[1].trim();
+      const bSecret = parts.slice(2).join(':').trim();
+      if (bName && bAccess && bSecret) {
+        bucketCredentials[bName] = { accessKeyId: bAccess, secretAccessKey: bSecret };
+        return bName;
+      }
+    }
+
+    return trimmed;
+  };
+
+  const activeBuckets = rawActiveEnv
+    ? rawActiveEnv.split(',').map(parseBucketSpec).filter(Boolean)
+    : [];
+
+  const fallbackBuckets = rawFallbackEnv
+    ? rawFallbackEnv.split(',').map(parseBucketSpec).filter(Boolean)
+    : [];
+
+  const combined = [...activeBuckets, ...fallbackBuckets];
+  if (combined.length === 0) {
+    combined.push('bubblle-20');
+  }
+
+  const allBuckets = Array.from(new Set(combined));
+  const resolvedActive = activeBuckets.length > 0 ? Array.from(new Set(activeBuckets)) : [allBuckets[0]];
+  const resolvedFallback = allBuckets.filter(b => !resolvedActive.includes(b));
+  const primaryBucket = resolvedActive[0] || allBuckets[0];
+
+  // Resolve credentials for all buckets
+  for (const bName of allBuckets) {
+    if (!bucketWeights[bName]) {
+      bucketWeights[bName] = 1;
+    }
+    if (!bucketCredentials[bName]) {
+      const envKeySuffix = bName.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase();
+      const envAccess = process.env[`FILEBASE_ACCESS_KEY_${envKeySuffix}`]?.trim();
+      const envSecret = process.env[`FILEBASE_SECRET_KEY_${envKeySuffix}`]?.trim();
+
+      if (envAccess && envSecret) {
+        bucketCredentials[bName] = { accessKeyId: envAccess, secretAccessKey: envSecret };
+      } else if (defaultAccessKey && defaultSecretKey) {
+        bucketCredentials[bName] = { accessKeyId: defaultAccessKey, secretAccessKey: defaultSecretKey };
+      }
+    }
+  }
+
+  return {
+    activeBuckets: resolvedActive,
+    fallbackBuckets: resolvedFallback,
+    allBuckets,
+    bucketCredentials,
+    bucketWeights,
+    primaryBucket,
+    strategy,
+  };
+};
+
+export const getBucket = (): string => getBucketConfig().primaryBucket;
+
+// ─── CLIENT CONNECTION POOL ──────────────────────────────────────────────────
+// Maintains reusable S3Client instances per credential pair (maximizes socket reuse & throughput)
+const s3ClientPool = new Map<string, S3Client>();
+
+export const getS3ClientForBucket = (bucketName?: string): S3Client => {
+  const config = getBucketConfig();
+  const targetBucket = bucketName || config.primaryBucket;
+  const creds = config.bucketCredentials[targetBucket] || {
+    accessKeyId: (process.env.FILEBASE_ACCESS_KEY || '').trim(),
+    secretAccessKey: (process.env.FILEBASE_SECRET_KEY || '').trim(),
+  };
+
+  const poolKey = `${creds.accessKeyId}:${creds.secretAccessKey}`;
+  let client = s3ClientPool.get(poolKey);
+  if (!client) {
+    client = new S3Client({
+      endpoint: 'https://s3.filebase.com',
+      region: 'us-east-1',
+      credentials: {
+        accessKeyId: creds.accessKeyId,
+        secretAccessKey: creds.secretAccessKey,
+      },
+      forcePathStyle: true,
+    });
+    s3ClientPool.set(poolKey, client);
+  }
+  return client;
+};
+
+export const getS3Client = (): S3Client => getS3ClientForBucket();
+export const s3Client = getS3Client();
+
+// ─── CIRCUIT BREAKER & BUCKET LOAD BALANCER ─────────────────────────────────
+
+interface BucketHealth {
+  consecutiveFailures: number;
+  lastFailureTime: number;
+  circuitOpen: boolean;
+  activeUploads: number;
+}
+
+class BucketLoadBalancer {
+  private healthMap = new Map<string, BucketHealth>();
+  private roundRobinIndex = 0;
+  private readonly FAILURE_THRESHOLD = 3;
+  private readonly CIRCUIT_COOLDOWN_MS = 30 * 1000; // 30 seconds
+
+  private getHealth(bucket: string): BucketHealth {
+    let health = this.healthMap.get(bucket);
+    if (!health) {
+      health = {
+        consecutiveFailures: 0,
+        lastFailureTime: 0,
+        circuitOpen: false,
+        activeUploads: 0,
+      };
+      this.healthMap.set(bucket, health);
+    }
+    return health;
+  }
+
+  public isHealthy(bucket: string): boolean {
+    const health = this.getHealth(bucket);
+    if (!health.circuitOpen) return true;
+
+    // Check if cooldown window has elapsed (half-open state: allow trial)
+    if (Date.now() - health.lastFailureTime > this.CIRCUIT_COOLDOWN_MS) {
+      health.circuitOpen = false;
+      health.consecutiveFailures = 0;
+      return true;
+    }
+    return false;
+  }
+
+  public recordUploadStart(bucket: string): void {
+    const health = this.getHealth(bucket);
+    health.activeUploads++;
+  }
+
+  public recordUploadSuccess(bucket: string): void {
+    const health = this.getHealth(bucket);
+    health.activeUploads = Math.max(0, health.activeUploads - 1);
+    health.consecutiveFailures = 0;
+    health.circuitOpen = false;
+  }
+
+  public recordUploadFailure(bucket: string, error?: any): void {
+    const health = this.getHealth(bucket);
+    health.activeUploads = Math.max(0, health.activeUploads - 1);
+    health.consecutiveFailures++;
+    health.lastFailureTime = Date.now();
+
+    const isFatalOrQuota =
+      error?.name === 'AccessDenied' ||
+      error?.name === 'QuotaExceeded' ||
+      error?.$metadata?.httpStatusCode === 403 ||
+      error?.$metadata?.httpStatusCode === 429 ||
+      health.consecutiveFailures >= this.FAILURE_THRESHOLD;
+
+    if (isFatalOrQuota) {
+      health.circuitOpen = true;
+      console.warn(
+        `⚠️ [BucketLoadBalancer] Circuit tripped for bucket "${bucket}" (${health.consecutiveFailures} consecutive failures). Isolated for 30s.`
+      );
+    }
+  }
+
+  /**
+   * Selects an ordered list of candidate buckets for an upload.
+   * The first bucket is selected by the configured strategy (round-robin, least-in-flight, etc.).
+   * Any remaining buckets serve as in-flight automatic failovers.
+   */
+  public selectUploadCandidates(): string[] {
+    const { activeBuckets, strategy, bucketWeights } = getBucketConfig();
+    if (activeBuckets.length <= 1) return [...activeBuckets];
+
+    const healthyBuckets = activeBuckets.filter(b => this.isHealthy(b));
+    const pool = healthyBuckets.length > 0 ? healthyBuckets : activeBuckets;
+
+    let chosenBucket: string;
+
+    switch (strategy) {
+      case 'least-in-flight': {
+        chosenBucket = pool.reduce((best, curr) => {
+          const bestHealth = this.getHealth(best);
+          const currHealth = this.getHealth(curr);
+          return currHealth.activeUploads < bestHealth.activeUploads ? curr : best;
+        }, pool[0]);
+        break;
+      }
+
+      case 'weighted': {
+        const expanded: string[] = [];
+        for (const b of pool) {
+          const w = bucketWeights[b] || 1;
+          for (let i = 0; i < w; i++) expanded.push(b);
+        }
+        const idx = (this.roundRobinIndex++) % expanded.length;
+        chosenBucket = expanded[idx];
+        break;
+      }
+
+      case 'random': {
+        chosenBucket = pool[Math.floor(Math.random() * pool.length)];
+        break;
+      }
+
+      case 'round-robin':
+      default: {
+        const idx = (this.roundRobinIndex++) % pool.length;
+        chosenBucket = pool[idx];
+        break;
+      }
+    }
+
+    // Return chosen bucket first, followed by other pool members as automatic failovers
+    return [chosenBucket, ...activeBuckets.filter(b => b !== chosenBucket)];
+  }
+}
+
+export const bucketLoadBalancer = new BucketLoadBalancer();
+
+// ─── HIGH PERFORMANCE BUCKET RESOLUTION & CACHING ────────────────────────────
+const memoryBucketCache = new Map<string, { bucket: string; expiresAt: number }>();
+const MEMORY_CACHE_MAX_SIZE = 10000;
+const MEMORY_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+const getCachedBucket = async (key: string): Promise<string | null> => {
+  const now = Date.now();
+  const mem = memoryBucketCache.get(key);
+  if (mem) {
+    if (mem.expiresAt > now) {
+      return mem.bucket;
+    }
+    memoryBucketCache.delete(key);
+  }
+
+  try {
+    const { getCache } = await import('./redis');
+    const redisBucket = await getCache(`media:bucket:${key}`);
+    if (redisBucket && typeof redisBucket === 'string') {
+      setMemoryBucket(key, redisBucket);
+      return redisBucket;
+    }
+  } catch {
+    // Redis unavailable / optional
+  }
+
+  return null;
+};
+
+const setMemoryBucket = (key: string, bucket: string): void => {
+  if (memoryBucketCache.size >= MEMORY_CACHE_MAX_SIZE) {
+    const keysToDelete = Array.from(memoryBucketCache.keys()).slice(0, 1000);
+    for (const k of keysToDelete) memoryBucketCache.delete(k);
+  }
+  memoryBucketCache.set(key, { bucket, expiresAt: Date.now() + MEMORY_CACHE_TTL_MS });
+};
+
+export const setCachedBucket = async (key: string, bucket: string): Promise<void> => {
+  setMemoryBucket(key, bucket);
+  try {
+    const { setCache } = await import('./redis');
+    await setCache(`media:bucket:${key}`, bucket, 604800); // 7 days TTL
+  } catch {
+    // Redis unavailable / optional
+  }
+};
+
+/**
+ * Extract storage bucket and key from a URL or raw key.
+ * Handles both virtual-hosted style (bucket.s3.filebase.com/KEY)
+ * and path-style (s3.filebase.com/bucket/KEY).
+ */
+export const extractBucketAndKey = (urlOrKey: string): { bucket?: string; key: string } => {
+  if (!urlOrKey) return { key: '' };
+
+  if (urlOrKey.startsWith('/uploads/') || urlOrKey.startsWith('uploads/')) {
+    return { key: urlOrKey };
+  }
+
+  try {
+    const parsed = new URL(urlOrKey);
+    let pathname = decodeURIComponent(parsed.pathname);
+    if (pathname.startsWith('/')) pathname = pathname.slice(1);
+
+    const hostname = parsed.hostname.toLowerCase();
+    const { allBuckets } = getBucketConfig();
+
+    // Check virtual-hosted style: <bucket>.s3.filebase.com
+    if (hostname.endsWith('.s3.filebase.com') || hostname.endsWith('.filebase.com')) {
+      const subdomain = hostname.split('.')[0];
+      if (subdomain && subdomain !== 's3') {
+        return { bucket: subdomain, key: pathname };
+      }
+    }
+
+    // Check path style: s3.filebase.com/<bucket>/<key>
+    if (hostname === 's3.filebase.com' || hostname === 'filebase.com') {
+      const firstSlashIdx = pathname.indexOf('/');
+      if (firstSlashIdx !== -1) {
+        const potentialBucket = pathname.substring(0, firstSlashIdx);
+        const actualKey = pathname.substring(firstSlashIdx + 1);
+        return { bucket: potentialBucket, key: actualKey };
+      }
+    }
+
+    // Check if pathname starts with any known bucket prefix
+    for (const b of allBuckets) {
+      if (pathname.startsWith(`${b}/`)) {
+        return { bucket: b, key: pathname.slice(b.length + 1) };
+      }
+    }
+
+    return { key: pathname };
+  } catch {
+    // Raw key string — check if prefixed with any known bucket
+    const { allBuckets } = getBucketConfig();
+    for (const b of allBuckets) {
+      if (urlOrKey.startsWith(`${b}/`)) {
+        return { bucket: b, key: urlOrKey.slice(b.length + 1) };
+      }
+    }
+    return { key: urlOrKey };
+  }
+};
+
+/**
+ * Backward compatibility helper to extract just the storage KEY.
  */
 export const extractKeyFromUrl = (url: string): string => {
-  try {
-    const parsed = new URL(url);
-    let path = parsed.pathname;
-    // Remove leading slash
-    if (path.startsWith('/')) path = path.slice(1);
-    // Strip bucket prefix for path-style URLs: "bubblle-19/messages/..." -> "messages/..."
-    if (path.startsWith(`${BUCKET}/`)) {
-      path = path.slice(BUCKET.length + 1);
-    } else if (FALLBACK_BUCKET && path.startsWith(`${FALLBACK_BUCKET}/`)) {
-      path = path.slice(FALLBACK_BUCKET.length + 1);
-    }
-    return path;
-  } catch {
-    // If URL parsing fails, assume it's already a key
-    return url;
+  return extractBucketAndKey(url).key;
+};
+
+/**
+ * Resolves which bucket holds a given key without unneeded round-trips.
+ * Fast-path:
+ * 1. Explicit bucket extracted from URL / key (0 ms)
+ * 2. In-memory cache hit (~0.001 ms)
+ * 3. Redis cache hit (~0.5 ms)
+ * 4. Defaults to primary bucket
+ */
+export const resolveBucketForKey = async (
+  keyOrUrl: string
+): Promise<{ bucket: string; key: string; isExplicit: boolean }> => {
+  const parsed = extractBucketAndKey(keyOrUrl);
+  if (parsed.bucket) {
+    return { bucket: parsed.bucket, key: parsed.key, isExplicit: true };
   }
+
+  const cached = await getCachedBucket(parsed.key);
+  if (cached) {
+    return { bucket: cached, key: parsed.key, isExplicit: true };
+  }
+
+  const { primaryBucket } = getBucketConfig();
+  return { bucket: primaryBucket, key: parsed.key, isExplicit: false };
 };
 
 const saveFileLocally = async (
   fileData: Buffer | fs.ReadStream,
   fileKey: string
 ): Promise<{ url: string; key: string }> => {
-  const safeFilename = fileKey.replace(/\//g, '_');
+  const safeFilename = fileKey.replace(/[\/\\]/g, '_');
   const localPath = path.join(uploadsDir, safeFilename);
 
   if (fileData instanceof fs.ReadStream) {
@@ -148,96 +484,126 @@ const saveFileLocally = async (
   return { url: relativeUrl, key: relativeUrl };
 };
 
+// ─── LOAD-BALANCED UPLOAD ────────────────────────────────────────────────────
+
 /**
- * Upload a file stream or buffer to Filebase (private bucket — no ACL).
- * IMPORTANT: We store the KEY (not the URL) for later presigning.
- * Returns { url (legacy compat), key } — always use `key` for new code.
+ * Upload a file stream or buffer to Filebase using the Bucket Load Balancer.
+ * Distributes writes across active buckets via Round-Robin or configured strategy.
+ * If the selected bucket errors or hits quota limits, the circuit breaker trips
+ * and the upload automatically retries against the next healthy bucket in the pool.
  */
 export const uploadToFilebase = async (
   fileData: Buffer | fs.ReadStream,
   fileKey: string,
   contentType: string
-): Promise<{ url: string; key: string }> => {
-  const accessKey = process.env.FILEBASE_ACCESS_KEY;
-  const secretKey = process.env.FILEBASE_SECRET_KEY;
-  const bypassFilebase = process.env.BYPASS_FILEBASE === 'true' || !accessKey || !secretKey;
+): Promise<{ url: string; key: string; bucket?: string }> => {
+  const config = getBucketConfig();
+  const bypassFilebase = process.env.BYPASS_FILEBASE === 'true';
 
-  if (bypassFilebase) {
-    // console.log('ℹ️ Bypassing Filebase, saving file locally.');
+  if (bypassFilebase || config.activeBuckets.length === 0) {
     return saveFileLocally(fileData, fileKey);
   }
 
-  try {
-    const upload = new Upload({
-      client: s3Client,
-      params: {
-        Bucket: BUCKET,
-        Key: fileKey,
-        Body: fileData,
-        ContentType: contentType,
-        // NOTE: No ACL — bucket is private. All access via presigned URLs.
-      },
-    });
+  // Get prioritized list of upload target buckets (selected strategy first, then failover standbys)
+  const candidateBuckets = bucketLoadBalancer.selectUploadCandidates();
+  let lastError: any = null;
 
-    await upload.done();
+  for (let i = 0; i < candidateBuckets.length; i++) {
+    const targetBucket = candidateBuckets[i];
+    const client = getS3ClientForBucket(targetBucket);
 
-    // Build a legacy URL for backward-compat with old DB records.
-    // Use path-style so extractKeyFromUrl can always recover the key.
-    const url = `https://s3.filebase.com/${BUCKET}/${fileKey}`;
-    return { url, key: fileKey };
-  } catch (error) {
-    console.warn('⚠️ S3 Upload failed, falling back to local storage:', error);
-    if (fileData instanceof fs.ReadStream) {
-      const filePath = (fileData as any).path;
-      if (filePath && typeof filePath === 'string' && fs.existsSync(filePath)) {
-        const newStream = fs.createReadStream(filePath);
-        return saveFileLocally(newStream, fileKey);
+    bucketLoadBalancer.recordUploadStart(targetBucket);
+
+    try {
+      let bodyData = fileData;
+      // If retrying with a ReadStream, recreate stream from disk if path exists
+      if (i > 0 && fileData instanceof fs.ReadStream) {
+        const filePath = (fileData as any).path;
+        if (filePath && typeof filePath === 'string' && fs.existsSync(filePath)) {
+          bodyData = fs.createReadStream(filePath);
+        }
       }
+
+      const upload = new Upload({
+        client,
+        params: {
+          Bucket: targetBucket,
+          Key: fileKey,
+          Body: bodyData,
+          ContentType: contentType,
+        },
+      });
+
+      await upload.done();
+
+      bucketLoadBalancer.recordUploadSuccess(targetBucket);
+      setCachedBucket(fileKey, targetBucket).catch(() => {});
+
+      if (i > 0) {
+        console.info(
+          `ℹ️ [BucketLoadBalancer] Upload succeeded on failover bucket: "${targetBucket}" (after failure on primary selection).`
+        );
+      }
+
+      // Always return path-style URL so the exact storage bucket is permanently encoded
+      const url = `https://s3.filebase.com/${targetBucket}/${fileKey}`;
+      return { url, key: fileKey, bucket: targetBucket };
+    } catch (error: any) {
+      lastError = error;
+      bucketLoadBalancer.recordUploadFailure(targetBucket, error);
+      console.warn(
+        `⚠️ [BucketLoadBalancer] Upload to bucket "${targetBucket}" failed (${error?.message || error}). Trying next bucket in pool...`
+      );
     }
-    return saveFileLocally(fileData, fileKey);
   }
+
+  // If all active buckets fail, fall back to local storage so user flow is uninterrupted
+  console.warn('⚠️ [Filebase] All configured S3 buckets failed, falling back to local storage:', lastError);
+  if (fileData instanceof fs.ReadStream) {
+    const filePath = (fileData as any).path;
+    if (filePath && typeof filePath === 'string' && fs.existsSync(filePath)) {
+      const newStream = fs.createReadStream(filePath);
+      return saveFileLocally(newStream, fileKey);
+    }
+  }
+  return saveFileLocally(fileData, fileKey);
 };
+
+// ─── PRESIGNED MEDIA URLS ────────────────────────────────────────────────────
 
 /**
  * Generate a short-lived (1 hour) presigned URL for accessing a private Filebase object.
- * Accepts either a raw storage KEY or a full Filebase URL (both styles).
- * If downloadName is provided, explicitly triggers browser "Save As" mechanics.
+ * Automatically resolves the correct storage bucket and client credentials.
  */
 export const getSignedMediaUrl = async (keyOrUrl: string, downloadName?: string): Promise<string> => {
   if (keyOrUrl.startsWith('http') && !keyOrUrl.includes('filebase.com')) {
     return keyOrUrl;
   }
-  const key = keyOrUrl.startsWith('http') ? extractKeyFromUrl(keyOrUrl) : keyOrUrl;
-  const target = await resolveTarget(key, urlNamesFallbackBucket(keyOrUrl));
-  const name = safeDownloadName(downloadName);
+  const { bucket, key } = await resolveBucketForKey(keyOrUrl);
+  const client = getS3ClientForBucket(bucket);
   const command = new GetObjectCommand({
-    Bucket: target.bucket,
+    Bucket: bucket,
     Key: key,
-    ...(name && { ResponseContentDisposition: contentDisposition(name) })
+    ...(downloadName && { ResponseContentDisposition: `attachment; filename="${downloadName}"` }),
   });
-  return await getSignedUrl(target.client, command, { expiresIn: 3600 });
+  return await getSignedUrl(client, command, { expiresIn: 3600 });
 };
 
 /**
- * Cached variant of getSignedMediaUrl for hot read paths (e.g. avatars in
- * formatUser, which runs on every profile/me and getMe). Presigning on every
- * request added latency AND produced a new URL each time, defeating the browser's
- * image cache. We cache the signed URL for slightly under its 1h expiry, so
- * repeated reads reuse one stable, cacheable URL. Falls back to direct signing if
- * Redis is unavailable. Only for cacheable, non-download (no filename) URLs.
+ * Cached variant of getSignedMediaUrl for hot read paths (avatars, profile images).
+ * Presigning is cached in Redis for 50 minutes to preserve browser cache and eliminate latency.
  */
 export const getSignedMediaUrlCached = async (keyOrUrl: string): Promise<string> => {
   if (keyOrUrl.startsWith('http') && !keyOrUrl.includes('filebase.com')) {
     return keyOrUrl;
   }
-  const key = keyOrUrl.startsWith('http') ? extractKeyFromUrl(keyOrUrl) : keyOrUrl;
-  const cacheKey = `media:signed:${key}`;
+  const { bucket, key } = await resolveBucketForKey(keyOrUrl);
+  const cacheKey = `media:signed:${bucket}:${key}`;
   try {
     const { getCache, setCache } = await import('./redis');
     const cached = await getCache(cacheKey);
     if (cached && typeof cached === 'string') return cached;
     const signed = await getSignedMediaUrl(keyOrUrl);
-    // 50 min TTL — comfortably under the 60 min presign expiry.
     await setCache(cacheKey, signed, 3000);
     return signed;
   } catch {
@@ -245,16 +611,24 @@ export const getSignedMediaUrlCached = async (keyOrUrl: string): Promise<string>
   }
 };
 
+// ─── STREAMING & PROXYING ────────────────────────────────────────────────────
+
 /**
  * Streams a Filebase object directly to the client response with proper cross-origin headers.
- * Helps prevent ERR_BLOCKED_BY_RESPONSE.NotSameOrigin from browser security policies.
+ * Supports Range headers for smooth audio and video streaming on mobile & desktop browsers.
  */
-export const streamS3Object = async (keyOrUrl: string, res: Response, downloadName?: string, range?: string): Promise<void> => {
+export const streamS3Object = async (
+  keyOrUrl: string,
+  res: Response,
+  downloadName?: string,
+  range?: string
+): Promise<void> => {
   if (keyOrUrl.startsWith('http') && !keyOrUrl.includes('filebase.com')) {
     res.redirect(keyOrUrl);
     return;
   }
-  const key = keyOrUrl.startsWith('http') ? extractKeyFromUrl(keyOrUrl) : keyOrUrl;
+
+  const { bucket: resolvedBucket, key } = await resolveBucketForKey(keyOrUrl);
 
   // Handle local fallback files directly
   if (key.startsWith('/uploads/') || key.startsWith('uploads/')) {
@@ -263,9 +637,8 @@ export const streamS3Object = async (keyOrUrl: string, res: Response, downloadNa
     if (fs.existsSync(localPath)) {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.setHeader('Access-Control-Allow-Origin', '*');
-      const localName = safeDownloadName(downloadName);
-      if (localName) {
-        res.setHeader('Content-Disposition', contentDisposition(localName));
+      if (downloadName) {
+        res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
       }
       fs.createReadStream(localPath).pipe(res);
       return;
@@ -275,65 +648,150 @@ export const streamS3Object = async (keyOrUrl: string, res: Response, downloadNa
     }
   }
 
-  try {
-    const name = safeDownloadName(downloadName);
-    const buildCommand = (bucket: string) => new GetObjectCommand({
-      Bucket: bucket,
-      Key: key,
-      // Forward the client's Range header. iOS AVPlayer (voice notes / video on
-      // the mobile app) probes with `Range: bytes=0-1` and REQUIRES a 206 Partial
-      // Content response — ignoring Range made audio silently unplayable on iPhones.
-      ...(range && { Range: range }),
-      ...(name && { ResponseContentDisposition: contentDisposition(name) })
-    });
+  const { allBuckets } = getBucketConfig();
 
-    // Current bucket first; if the object isn't there, try the previous bucket.
-    const fb = fallbackTarget();
-    const preferFallback = urlNamesFallbackBucket(keyOrUrl);
-    const first = preferFallback && fb ? fb : primaryTarget();
-    const second = preferFallback ? primaryTarget() : fb;
-    let response;
+  // Try the resolved bucket first, then remaining fallback buckets
+  const candidateBuckets = [
+    resolvedBucket,
+    ...allBuckets.filter(b => b !== resolvedBucket),
+  ];
+
+  let lastError: any = null;
+
+  for (let i = 0; i < candidateBuckets.length; i++) {
+    const currentBucket = candidateBuckets[i];
+    const client = getS3ClientForBucket(currentBucket);
+
     try {
-      response = await first.client.send(buildCommand(first.bucket));
-    } catch (err: any) {
-      if (!second || !isMissingObject(err)) throw err;
-      response = await second.client.send(buildCommand(second.bucket));
-    }
+      const command = new GetObjectCommand({
+        Bucket: currentBucket,
+        Key: key,
+        ...(range && { Range: range }),
+        ...(downloadName && { ResponseContentDisposition: `attachment; filename="${downloadName}"` }),
+      });
 
-    if (range && response.ContentRange) {
-      res.status(206);
-    }
+      const response = await client.send(command);
 
-    if (response.ContentType) {
-      res.setHeader('Content-Type', response.ContentType);
-    }
-    if (response.ContentLength) {
-      res.setHeader('Content-Length', response.ContentLength);
-    }
-    if (response.ContentRange) {
-      res.setHeader('Content-Range', response.ContentRange);
-    }
-    res.setHeader('Accept-Ranges', 'bytes');
+      // Successfully retrieved! Cache bucket association for future instant lookups
+      setCachedBucket(key, currentBucket).catch(() => {});
 
-    // Explicitly allow cross-origin embedder policies to access this resource
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Access-Control-Allow-Origin', '*');
+      if (range && response.ContentRange) {
+        res.status(206);
+      }
 
-    if (name) {
-      res.setHeader('Content-Disposition', contentDisposition(name));
-      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Type');
-    }
+      if (response.ContentType) {
+        res.setHeader('Content-Type', response.ContentType);
+      }
+      if (response.ContentLength) {
+        res.setHeader('Content-Length', response.ContentLength);
+      }
+      if (response.ContentRange) {
+        res.setHeader('Content-Range', response.ContentRange);
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Access-Control-Allow-Origin', '*');
 
-    const stream = response.Body as Readable;
-    stream.pipe(res);
-  } catch (error: any) {
-    console.error(`[Filebase] Streaming error for key: ${key}`, error);
-    // Fallback: If it's a NoSuchKey error or similar, return 404
-    if (error.name === 'NoSuchKey') {
-      res.status(404).json({ message: 'File not found on storage server' });
-    } else {
-      res.status(500).json({ message: 'Error streaming file: ' + error.message });
+      if (!range) {
+        res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+        res.setHeader('Vary', 'Accept-Encoding');
+      }
+
+      if (downloadName) {
+        res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      }
+
+      const stream = response.Body as Readable;
+      stream.pipe(res);
+      return;
+    } catch (error: any) {
+      lastError = error;
+      const isNotFound =
+        error.name === 'NoSuchKey' ||
+        error.name === 'NoSuchBucket' ||
+        error.name === 'NotFound' ||
+        error.$metadata?.httpStatusCode === 404;
+
+      if (!isNotFound && error.name !== 'AccessDenied') {
+        break;
+      }
     }
+  }
+
+  console.error(`[Filebase] Streaming error for key: ${key}`, lastError);
+  if (
+    lastError?.name === 'NoSuchKey' ||
+    lastError?.name === 'NoSuchBucket' ||
+    lastError?.name === 'NotFound' ||
+    lastError?.$metadata?.httpStatusCode === 404
+  ) {
+    res.status(404).json({ message: 'File not found on storage server' });
+  } else {
+    res.status(500).json({ message: 'Error streaming file: ' + (lastError?.message || 'Unknown error') });
   }
 };
 
+// ─── DELETION & DOWNLOAD HELPERS ─────────────────────────────────────────────
+
+/**
+ * Delete an object across Filebase buckets with their respective credentials.
+ */
+export const deleteFromFilebase = async (keyOrUrl: string): Promise<void> => {
+  const { bucket: explicitBucket, key } = await resolveBucketForKey(keyOrUrl);
+  const { allBuckets } = getBucketConfig();
+
+  const targets = explicitBucket ? [explicitBucket] : allBuckets;
+  await Promise.allSettled(
+    targets.map(bucket => {
+      const client = getS3ClientForBucket(bucket);
+      return client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+    })
+  );
+
+  memoryBucketCache.delete(key);
+  try {
+    const { deleteCache } = await import('./redis');
+    await deleteCache(`media:bucket:${key}`);
+  } catch {}
+};
+
+/**
+ * Download a Filebase/S3 object to a temp file, searching primary & fallback buckets.
+ */
+export const downloadS3ObjectToTempFile = async (keyOrUrl: string): Promise<string> => {
+  const { bucket: resolvedBucket, key } = await resolveBucketForKey(keyOrUrl);
+  const { allBuckets } = getBucketConfig();
+  const ext = path.extname(key) || '.ogg';
+  const tmpPath = path.join(os.tmpdir(), `egress-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
+
+  const candidateBuckets = [
+    resolvedBucket,
+    ...allBuckets.filter(b => b !== resolvedBucket),
+  ];
+
+  let lastError: any = null;
+
+  for (const currentBucket of candidateBuckets) {
+    try {
+      const client = getS3ClientForBucket(currentBucket);
+      const command = new GetObjectCommand({ Bucket: currentBucket, Key: key });
+      const response = await client.send(command);
+      const body = response.Body as Readable;
+
+      await new Promise<void>((resolve, reject) => {
+        const out = fs.createWriteStream(tmpPath);
+        body.pipe(out);
+        body.on('error', reject);
+        out.on('error', reject);
+        out.on('finish', () => resolve());
+      });
+
+      setCachedBucket(key, currentBucket).catch(() => {});
+      return tmpPath;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError || new Error(`Could not download S3 object ${key}`);
+};

@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { WorkspaceFile } from '../models/workspaceFile';
-import { uploadToFilebase, getSignedMediaUrl, extractKeyFromUrl, streamS3Object } from '../utils/filebase';
+import { uploadToFilebase, getSignedMediaUrl, extractKeyFromUrl, streamS3Object, deleteFromFilebase } from '../utils/filebase';
 import { DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client } from '../utils/filebase';
 import * as fs from 'fs';
@@ -284,10 +284,10 @@ export const deleteWorkspaceFile = async (req: AuthRequest, res: Response): Prom
       res.status(403).json({ message: 'Only the file owner can delete it' }); return;
     }
 
-    // Delete from Filebase if it's a real file
+    // Delete from Filebase across balanced / fallback buckets
     try {
       if (!file.isFolder && file.fileKey) {
-        await s3Client.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: file.fileKey }));
+        await deleteFromFilebase(file.fileKey);
       }
     } catch (e) {
       console.error('[Workspace] Filebase delete failed, removing DB record anyway:', e);
