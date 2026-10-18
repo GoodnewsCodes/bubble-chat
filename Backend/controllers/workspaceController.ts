@@ -77,6 +77,7 @@ export const uploadWorkspaceFile = async (req: AuthRequest, res: Response): Prom
       const fileKey = `workspace/${req.user._id}/${Date.now()}-${req.file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_')}`;
       const stream = fs.createReadStream(req.file.path);
       const resData = await uploadToFilebase(stream, fileKey, req.file.mimetype);
+      try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
       url = resData.url;
       key = resData.key;
       fileType = resolveFileType(req.file.mimetype);

@@ -105,10 +105,18 @@ export const getBucketConfig = (): BucketConfig => {
       const bName = parts[0].trim();
       const bAccess = parts[1].trim();
       const bSecret = parts.slice(2).join(':').trim();
-      if (bName && bAccess && bSecret) {
+      if (
+        bName &&
+        bAccess &&
+        bSecret &&
+        !bAccess.includes('OLD_ACCESS') &&
+        !bAccess.includes('your_') &&
+        !bAccess.includes('add_your_')
+      ) {
         bucketCredentials[bName] = { accessKeyId: bAccess, secretAccessKey: bSecret };
         return bName;
       }
+      return '';
     }
 
     return trimmed;
@@ -462,46 +470,44 @@ export const resolveBucketForKey = async (
   return { bucket: primaryBucket, key: parsed.key, isExplicit: false };
 };
 
-const saveFileLocally = async (
-  fileData: Buffer | fs.ReadStream,
-  fileKey: string
-): Promise<{ url: string; key: string }> => {
-  const safeFilename = fileKey.replace(/[\/\\]/g, '_');
-  const localPath = path.join(uploadsDir, safeFilename);
-
-  if (fileData instanceof fs.ReadStream) {
-    const writeStream = fs.createWriteStream(localPath);
-    await new Promise((resolve, reject) => {
-      fileData.pipe(writeStream);
-      writeStream.on('finish', resolve);
-      writeStream.on('error', reject);
-    });
-  } else {
-    fs.writeFileSync(localPath, fileData);
-  }
-
-  const relativeUrl = `/uploads/${safeFilename}`;
-  return { url: relativeUrl, key: relativeUrl };
-};
-
-// ─── LOAD-BALANCED UPLOAD ────────────────────────────────────────────────────
+// ─── LOAD-BALANCED UPLOAD (FILEBASE ONLY) ────────────────────────────────────
 
 /**
  * Upload a file stream or buffer to Filebase using the Bucket Load Balancer.
  * Distributes writes across active buckets via Round-Robin or configured strategy.
  * If the selected bucket errors or hits quota limits, the circuit breaker trips
  * and the upload automatically retries against the next healthy bucket in the pool.
+ *
+ * NOTE: All uploads are strictly uploaded to Filebase S3 only (no local storage).
  */
 export const uploadToFilebase = async (
   fileData: Buffer | fs.ReadStream,
   fileKey: string,
   contentType: string
-): Promise<{ url: string; key: string; bucket?: string }> => {
+): Promise<{ url: string; key: string; bucket: string }> => {
   const config = getBucketConfig();
-  const bypassFilebase = process.env.BYPASS_FILEBASE === 'true';
 
-  if (bypassFilebase || config.activeBuckets.length === 0) {
-    return saveFileLocally(fileData, fileKey);
+  if (config.activeBuckets.length === 0) {
+    throw new Error('No active Filebase storage buckets configured');
+  }
+
+  // If fileData is a ReadStream from a file on disk, read it as a Buffer if <= 50MB
+  // so that S3 upload (and any automatic retries across candidate buckets) is 100% reliable
+  // with exact Content-Length and no consumed-stream issues.
+  let preparedData: Buffer | fs.ReadStream = fileData;
+  let sourceFilePath: string | undefined;
+
+  if (fileData instanceof fs.ReadStream) {
+    const p = (fileData as any).path;
+    if (typeof p === 'string' && fs.existsSync(p)) {
+      sourceFilePath = p;
+      try {
+        const stat = fs.statSync(p);
+        if (stat.size <= 50 * 1024 * 1024) {
+          preparedData = fs.readFileSync(p);
+        }
+      } catch {}
+    }
   }
 
   // Get prioritized list of upload target buckets (selected strategy first, then failover standbys)
@@ -515,13 +521,10 @@ export const uploadToFilebase = async (
     bucketLoadBalancer.recordUploadStart(targetBucket);
 
     try {
-      let bodyData = fileData;
-      // If retrying with a ReadStream, recreate stream from disk if path exists
-      if (i > 0 && fileData instanceof fs.ReadStream) {
-        const filePath = (fileData as any).path;
-        if (filePath && typeof filePath === 'string' && fs.existsSync(filePath)) {
-          bodyData = fs.createReadStream(filePath);
-        }
+      let bodyData = preparedData;
+      // If retrying with a large stream (>50MB), recreate stream from disk if path exists
+      if (i > 0 && sourceFilePath && fs.existsSync(sourceFilePath)) {
+        bodyData = fs.createReadStream(sourceFilePath);
       }
 
       const upload = new Upload({
@@ -557,16 +560,9 @@ export const uploadToFilebase = async (
     }
   }
 
-  // If all active buckets fail, fall back to local storage so user flow is uninterrupted
-  console.warn('⚠️ [Filebase] All configured S3 buckets failed, falling back to local storage:', lastError);
-  if (fileData instanceof fs.ReadStream) {
-    const filePath = (fileData as any).path;
-    if (filePath && typeof filePath === 'string' && fs.existsSync(filePath)) {
-      const newStream = fs.createReadStream(filePath);
-      return saveFileLocally(newStream, fileKey);
-    }
-  }
-  return saveFileLocally(fileData, fileKey);
+  // Strictly Filebase only: throw error if all active buckets fail
+  console.error('❌ [Filebase] All configured Filebase S3 buckets failed for upload:', lastError);
+  throw new Error(`Filebase S3 upload failed across all active buckets: ${lastError?.message || lastError}`);
 };
 
 // ─── PRESIGNED MEDIA URLS ────────────────────────────────────────────────────
@@ -630,15 +626,44 @@ export const streamS3Object = async (
 
   const { bucket: resolvedBucket, key } = await resolveBucketForKey(keyOrUrl);
 
+  // Helper to locate a local file across all potential upload directories
+  const findLocalPath = (fileIdentifier: string): string | null => {
+    const raw = fileIdentifier.replace(/^\/?uploads\//, '').replace(/^.*[\\\/]/, '');
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {}
+
+    const candidates = [
+      path.join(uploadsDir, raw),
+      path.join(uploadsDir, decoded),
+      path.join(__dirname, '..', 'uploads', raw),
+      path.join(__dirname, '..', 'uploads', decoded),
+      path.join(__dirname, '..', 'Backend', 'uploads', raw),
+      path.join(__dirname, '..', 'Backend', 'uploads', decoded),
+      path.join(process.cwd(), 'uploads', raw),
+      path.join(process.cwd(), 'uploads', decoded),
+      path.join(process.cwd(), 'Backend', 'uploads', raw),
+      path.join(process.cwd(), 'Backend', 'uploads', decoded),
+      path.join(os.tmpdir(), raw),
+      path.join(os.tmpdir(), decoded),
+    ];
+
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  };
+
   // Handle local fallback files directly
-  if (key.startsWith('/uploads/') || key.startsWith('uploads/')) {
-    const filename = key.replace(/^\/?uploads\//, '');
-    const localPath = path.join(uploadsDir, filename);
-    if (fs.existsSync(localPath)) {
+  if (key.startsWith('/uploads/') || key.startsWith('uploads/') || keyOrUrl.includes('/uploads/')) {
+    const localPath = findLocalPath(key);
+    if (localPath) {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.setHeader('Access-Control-Allow-Origin', '*');
       if (downloadName) {
-        res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Type');
       }
       fs.createReadStream(localPath).pipe(res);
       return;
@@ -699,6 +724,7 @@ export const streamS3Object = async (
 
       if (downloadName) {
         res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Type');
       }
 
       const stream = response.Body as Readable;
@@ -716,6 +742,19 @@ export const streamS3Object = async (
         break;
       }
     }
+  }
+
+  // Resilient fallback: If not found on S3, check if it was saved locally
+  const localFallbackPath = findLocalPath(key);
+  if (localFallbackPath) {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (downloadName) {
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Type');
+    }
+    fs.createReadStream(localFallbackPath).pipe(res);
+    return;
   }
 
   console.error(`[Filebase] Streaming error for key: ${key}`, lastError);

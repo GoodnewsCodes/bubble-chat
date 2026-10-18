@@ -395,6 +395,7 @@ app.use(async (req, res, next) => {
 
 // Static upload folder bypass
 app.use('/uploads', express.static(uploadsDir));
+app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
 
 // API Routes & Aliases
 app.use('/auth', authRoutes); // Alias /auth -> /api/v1/auth (e.g. /auth/google/callback)

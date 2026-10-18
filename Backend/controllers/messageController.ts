@@ -250,7 +250,7 @@ export const emitToConversation = async (
           }
         }
 
-        fs.unlinkSync(req.file.path);
+        try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
         mediaUrl = result.url;
         fileSize = req.file.size;
 
@@ -263,6 +263,7 @@ export const emitToConversation = async (
           ...(durationVal && { duration: durationVal })
         };
       } catch (uploadErr: any) {
+        try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
         res.status(500).json({ message: `File upload failed: ${uploadErr.message}` });
         return;
       }
@@ -675,7 +676,7 @@ export const emitToConversation = async (
       const safeOrigName = (req.file.originalname || 'upload').replace(/[^a-zA-Z0-9.-]/g, '_');
       const fileKey = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeOrigName}`;
       const result = await uploadToFilebase(fs.createReadStream(req.file.path), fileKey, req.file.mimetype);
-      fs.unlinkSync(req.file.path);
+      try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
       res.status(200).json({
         url: result.url,
         file_key: result.key, // result.key exists in { url, key }
@@ -683,6 +684,7 @@ export const emitToConversation = async (
         size: req.file.size
       });
     } catch (error: any) {
+      try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
       res.status(500).json({ message: error.message });
     }
   };

@@ -392,8 +392,9 @@ app.use(async (req, res, next) => {
   }
 });
 
-// Static upload folder bypass
+// Static upload folder bypass (serves from both root and Backend uploads)
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use('/uploads', express.static(path.join(__dirname, 'Backend', 'uploads')));
 
 // API Routes
 app.use('/api/v1/chat', chatRoutes);

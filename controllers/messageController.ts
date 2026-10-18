@@ -205,9 +205,12 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
 
   if (req.file) {
     try {
+      const origName = req.file.originalname || 'upload';
+      const safeOrigName = origName.replace(/[^a-zA-Z0-9.-]/g, '_');
+      const fileKey = `messages/${chatId || 'general'}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeOrigName}`;
       const result = await uploadToFilebase(
         fs.createReadStream(req.file.path),
-        req.file.originalname,
+        fileKey,
         req.file.mimetype
       );
 
@@ -223,7 +226,7 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       // unlinked (transcription is slow, so it can't block the send response).
       if (message_type === 'voice' || req.file.mimetype.startsWith('audio/')) {
         try {
-          const ext = path.extname(req.file.originalname) || '.webm';
+          const ext = path.extname(origName) || '.webm';
           voiceTranscriptionPath = path.join(os.tmpdir(), `voice-stt-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
           fs.copyFileSync(req.file.path, voiceTranscriptionPath);
         } catch (copyErr) {
@@ -232,7 +235,7 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
         }
       }
 
-      fs.unlinkSync(req.file.path);
+      try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
       mediaUrl = result.url;
       fileSize = req.file.size;
 
@@ -243,6 +246,7 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
         ...(durationVal && { duration: durationVal })
       };
     } catch (uploadErr: any) {
+      try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
       res.status(500).json({ message: `File upload failed: ${uploadErr.message}` });
       return;
     }
@@ -587,8 +591,10 @@ export const uploadMedia = async (req: AuthRequest, res: Response): Promise<void
   }
 
   try {
-    const result = await uploadToFilebase(fs.createReadStream(req.file.path), req.file.originalname, req.file.mimetype);
-    fs.unlinkSync(req.file.path);
+    const safeOrigName = (req.file.originalname || 'upload').replace(/[^a-zA-Z0-9.-]/g, '_');
+    const fileKey = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeOrigName}`;
+    const result = await uploadToFilebase(fs.createReadStream(req.file.path), fileKey, req.file.mimetype);
+    try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
     res.status(200).json({
       url: result.url,
       file_key: result.key, // result.key exists in { url, key }
@@ -596,6 +602,7 @@ export const uploadMedia = async (req: AuthRequest, res: Response): Promise<void
       size: req.file.size
     });
   } catch (error: any) {
+    try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
     res.status(500).json({ message: error.message });
   }
 };
