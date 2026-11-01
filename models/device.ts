@@ -40,6 +40,10 @@ export interface IDevice extends Document {
 
   name?: string; // human label ("iPhone 15", "Chrome · Mac")
   platform?: 'ios' | 'android' | 'web' | 'brain';
+  /** Key format. `web-ecdh-v1` is the Web Crypto transport envelope format.
+   *  `mobile-nacl-v1` is the TweetNaCl X25519/XSalsa20-Poly1305 format used by
+   *  the React Native mobile clients. */
+  protocol?: 'signal' | 'web-ecdh-v1' | 'mobile-nacl-v1';
   /** True for the org Brain's device — used to enforce the DM privacy boundary. */
   isBrain: boolean;
 
@@ -73,6 +77,7 @@ const DeviceSchema: Schema<IDevice> = new Schema(
 
     name: { type: String, default: '' },
     platform: { type: String, enum: ['ios', 'android', 'web', 'brain'] },
+    protocol: { type: String, enum: ['signal', 'web-ecdh-v1', 'mobile-nacl-v1'], default: 'signal' },
     isBrain: { type: Boolean, default: false },
 
     lastSeenAt: { type: Date, default: Date.now },

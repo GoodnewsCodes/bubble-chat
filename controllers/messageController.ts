@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { Message } from '../models/messages';
 import { Conversation } from '../models/conversations';
+import { Device } from '../models/device';
 import { uploadToFilebase, getSignedMediaUrl, streamS3Object } from '../utils/filebase';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -12,6 +13,7 @@ import { sendPushNotification } from '../utils/push';
 import { brainEventBus } from '../utils/brainEventListener';
 import { logActivity } from './activityLogController';
 import { formatConversation } from './chatController';
+import mongoose from 'mongoose';
 
 export interface AuthRequest extends Request {
   user?: any;
@@ -63,6 +65,7 @@ const formatSender = async (u: any) => {
     isOnline: u.isOnline ?? false,
     status_message: u.status_message || null,
     publicKey: u.publicKey || null,
+    is_bot: u.is_bot ?? false,
   };
 };
 
@@ -75,7 +78,7 @@ export const formatMessage = async (m: any) => ({
   message_type: m.message_type || 'text',
   parent_message: m.parent_message ? {
     id: m.parent_message._id,
-    content: m.parent_message.content || '[Media]',
+    content: m.parent_message.is_encrypted ? '🔒 Encrypted message' : (m.parent_message.content || '[Media]'),
     sender: m.parent_message.sender ? {
       full_name: m.parent_message.sender.full_name,
       uniqueTag: m.parent_message.sender.uniqueTag,
@@ -83,7 +86,15 @@ export const formatMessage = async (m: any) => ({
   } : null,
   is_forwarded: m.is_forwarded ?? false,
   is_announcement: m.is_announcement ?? false,
-  is_encrypted: m.is_encrypted ?? false,
+  is_encrypted: true,
+  crypto_version: m.crypto_version ?? 0,
+  client_id: m.client_id || null,
+  clientId: m.client_id || null,
+  // Opaque device envelopes are intentionally forwarded intact. The server
+  // never decrypts or attempts to inspect their bodies.
+  ciphertext: m.ciphertext || null,
+  envelopes: Array.isArray(m.envelopes) ? m.envelopes : [],
+  epoch: m.epoch ?? null,
 
   // Media & Metadata
   mediaUrl: m.mediaUrl || null,
@@ -120,6 +131,19 @@ export const formatMessage = async (m: any) => ({
   createdAt: m.createdAt,
   updatedAt: m.updatedAt,
 });
+
+export const isGenericHelloBoilerplate = (m: any): boolean => {
+  if (!m) return false;
+  if (m.mediaUrl || m.message_type === 'call' || m.message_type === 'image' || m.message_type === 'voice' || m.message_type === 'file' || m.message_type === 'video') {
+    return false;
+  }
+  if (m.ciphertext && m.ciphertext !== 'sealed' && (!m.content || m.content.length === 0)) {
+    return false;
+  }
+  const c = typeof m.content === 'string' ? m.content.trim() : '';
+  if (!c) return false;
+  return /^(hello|hey|hi|say hello!?)\s*([👋.,!?-]*)$/i.test(c);
+};
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
@@ -197,7 +221,14 @@ const transcribeVoiceNoteAsync = async (
 };
 
 export const sendMessage = async (req: AuthRequest, res: Response): Promise<void> => {
-  let { content, chatId, message_type, mediaUrl, mediaType, parent_message, fileSize, media_metadata, is_encrypted, location, mentions, media_duration, clientId } = req.body;
+  let { content, chatId, message_type, mediaUrl, mediaType, parent_message, fileSize, media_metadata, is_encrypted, crypto_version, ciphertext, envelopes, location, mentions, media_duration, clientId, senderDeviceId, epoch, keyEnvelopes } = req.body;
+
+  // FormData string normalization
+  if (typeof is_encrypted === 'string') is_encrypted = is_encrypted === 'true';
+  if (typeof crypto_version === 'string') crypto_version = parseInt(crypto_version, 10);
+  if (typeof envelopes === 'string') {
+    try { envelopes = JSON.parse(envelopes); } catch (e) { envelopes = []; }
+  }
 
   // Set when a voice note is uploaded: a copy of the audio kept on disk so the
   // async transcription can run after we've already replied to the client.
@@ -235,7 +266,7 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
         }
       }
 
-      try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
+      try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch { }
       mediaUrl = result.url;
       fileSize = req.file.size;
 
@@ -246,13 +277,15 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
         ...(durationVal && { duration: durationVal })
       };
     } catch (uploadErr: any) {
-      try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
+      try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch { }
       res.status(500).json({ message: `File upload failed: ${uploadErr.message}` });
       return;
     }
   }
 
-  if ((!content && !mediaUrl) || !chatId) {
+  // Accept crypto_version 2 (web ECDH-P256/AES-GCM), 3 (mobile NaCl X25519), and 4 (Signal Protocol Double Ratchet).
+  const isE2EE = is_encrypted === true && (Number(crypto_version) >= 2 && Number(crypto_version) <= 4) && Array.isArray(envelopes) && envelopes.length > 0;
+  if ((!content && !mediaUrl && !isE2EE) || !chatId) {
     res.status(400).json({ message: 'Missing required message fields' });
     return;
   }
@@ -269,6 +302,80 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
     if (!isParticipant) {
       res.status(403).json({ message: 'Forbidden: You are not a participant in this conversation' });
       return;
+    }
+
+    // Epoch validation for group messaging
+    if (convo.isGroupChat && typeof epoch === 'number' && typeof convo.epoch === 'number' && epoch !== convo.epoch) {
+      res.status(409).json({ code: 'STALE_EPOCH', epoch: convo.epoch });
+      return;
+    }
+
+    if (isE2EE) {
+      if (typeof ciphertext !== 'string' || ciphertext.length > 256 || envelopes.length > 1000) {
+        res.status(400).json({ message: 'Invalid encrypted message payload' });
+        return;
+      }
+
+      // Check brain opt-in boundary
+      const brainDevices = await Device.find({ isBrain: true, revokedAt: null }).select('userId deviceId').lean();
+      const brainKeys = new Set(brainDevices.map(d => `${d.userId}:${d.deviceId}`));
+      const allEnvs = [...(envelopes || []), ...(Array.isArray(keyEnvelopes) ? keyEnvelopes : [])];
+      const toBrain = allEnvs.some((e: any) => brainKeys.has(`${e.recipientUserId}:${e.recipientDeviceId}`));
+      if (toBrain && (!convo.isGroupChat || !convo.brainOptIn)) {
+        res.status(403).json({ code: 'BRAIN_NOT_ALLOWED' });
+        return;
+      }
+
+      const memberIds = new Set(convo.users.map((u: any) => String(u)));
+      const uniqueRecipients = new Set<string>();
+      const validTypes = new Set(['sealed', 'prekey', 'message', 'group']);
+      for (const envelope of envelopes) {
+        if (!envelope || !validTypes.has(envelope.type) || typeof envelope.body !== 'string' || envelope.body.length > 64_000 ||
+          !envelope.recipientUserId || !envelope.recipientDeviceId || !memberIds.has(String(envelope.recipientUserId))) {
+          res.status(400).json({ message: 'Invalid encrypted envelope' });
+          return;
+        }
+        uniqueRecipients.add(`${envelope.recipientUserId}:${envelope.recipientDeviceId}`);
+      }
+      if (uniqueRecipients.size !== envelopes.length) {
+        res.status(400).json({ message: 'Duplicate encrypted envelope' });
+        return;
+      }
+
+      // Check device consistency for Signal v4 messages
+      if (Number(crypto_version) === 4) {
+        const activeDevices = await Device.find({
+          userId: { $in: convo.users },
+          $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
+        }).select('userId deviceId').lean();
+
+        const want = new Set(activeDevices.map(d => `${d.userId}:${d.deviceId}`));
+        if (senderDeviceId) {
+          want.delete(`${req.user._id}:${senderDeviceId}`);
+        }
+        const got = new Set(envelopes.map((e: any) => `${e.recipientUserId}:${e.recipientDeviceId}`));
+        const missing = Array.from(want).filter(k => !got.has(k));
+        const extra = Array.from(got).filter(k => !want.has(String(k)));
+        if (missing.length || extra.length) {
+          res.status(409).json({ code: 'DEVICE_MISMATCH', missing, extra });
+          return;
+        }
+      } else {
+        // Confirm each named device belongs to declared member and is unrevoked
+        const deviceChecks = await Promise.all(envelopes.map((envelope: any) => Device.exists({
+          userId: new mongoose.Types.ObjectId(String(envelope.recipientUserId)),
+          deviceId: String(envelope.recipientDeviceId),
+          $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
+        })));
+        if (deviceChecks.some(exists => !exists)) {
+          res.status(400).json({ message: 'An encrypted recipient device is unavailable; refresh and try again' });
+          return;
+        }
+      }
+
+      // Never retain plaintext if an encrypted request happens to include it.
+      content = '';
+      mentions = [];
     }
 
     // "@all" in a group message notifies every member, regardless of what the
@@ -311,7 +418,10 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       parent_message,
       fileSize,
       media_metadata,
-      is_encrypted: false, // E2EE removed — messages are always stored as plaintext
+      is_encrypted: true,
+      crypto_version: isE2EE ? (Number(crypto_version) || 3) : 0,
+      ciphertext: isE2EE ? ciphertext : undefined,
+      envelopes: isE2EE ? envelopes : undefined,
       location,
       mentions: mentions || [],
       readBy: [req.user._id],
@@ -403,7 +513,9 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
             : senderName;
 
           let pushBody = '';
-          if (newMessage.message_type === 'text') {
+          if (newMessage.is_encrypted) {
+            pushBody = '🔒 Encrypted message';
+          } else if (newMessage.message_type === 'text') {
             pushBody = newMessage.content || 'Sent a message';
           } else if (newMessage.message_type === 'image') {
             pushBody = '🖼️ Sent an image';
@@ -426,7 +538,7 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
     }
 
     // 🧠 Brain ingestion — fire-and-forget for group chats only
-    if (convo.isGroupChat && content && content.trim().length >= 10) {
+    if (!isE2EE && convo.isGroupChat && content && content.trim().length >= 10) {
       setImmediate(() => {
         brainEventBus.emit('group_message_sent', {
           messageId: String(newMessage._id),
@@ -529,20 +641,37 @@ export const allMessages = async (req: AuthRequest, res: Response): Promise<void
     const sinceDate = sinceRaw ? new Date(sinceRaw) : null;
     const sinceValid = sinceDate && !isNaN(sinceDate.getTime());
 
-    const messages = await Message.find({
+    const limit = Math.min(Math.max(Number(req.query.limit) || 0, 0), 100);
+    const beforeRaw = typeof req.query.before === 'string' ? req.query.before : undefined;
+    const beforeDate = beforeRaw ? new Date(beforeRaw) : null;
+    const beforeValid = beforeDate && !isNaN(beforeDate.getTime());
+
+    const filter: any = {
       chat: req.params.chatId,
       deletedFor: { $ne: req.user._id },
-      ...(sinceValid ? { $or: [{ createdAt: { $gt: sinceDate } }, { updatedAt: { $gt: sinceDate } }] } : {}),
-    })
-      .populate('sender', 'full_name username avatar email uniqueTag isOnline status_message publicKey')
+    };
+
+    if (beforeValid) {
+      filter.createdAt = { $lt: beforeDate };
+    }
+    if (sinceValid) {
+      filter.$or = [{ createdAt: { $gt: sinceDate } }, { updatedAt: { $gt: sinceDate } }];
+    }
+
+    const query = Message.find(filter)
+      .populate('sender', 'full_name username avatar email uniqueTag isOnline status_message publicKey is_bot')
       .populate('chat')
       .populate({
         path: 'parent_message',
         populate: { path: 'sender', select: 'full_name uniqueTag' }
-      })
-      .sort({ createdAt: 1 });
+      });
 
-    const formatted = await Promise.all(messages.map(formatMessage));
+    const messages = limit > 0
+      ? (await query.sort({ createdAt: -1 }).limit(limit)).reverse()
+      : await query.sort({ createdAt: 1 });
+
+    const nonBoilerplate = messages.filter(m => !isGenericHelloBoilerplate(m));
+    const formatted = await Promise.all(nonBoilerplate.map(formatMessage));
     res.status(200).json(formatted);
 
     // Offline delivery catch-up: fetching history means every message in it has
@@ -594,7 +723,7 @@ export const uploadMedia = async (req: AuthRequest, res: Response): Promise<void
     const safeOrigName = (req.file.originalname || 'upload').replace(/[^a-zA-Z0-9.-]/g, '_');
     const fileKey = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeOrigName}`;
     const result = await uploadToFilebase(fs.createReadStream(req.file.path), fileKey, req.file.mimetype);
-    try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
+    try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch { }
     res.status(200).json({
       url: result.url,
       file_key: result.key, // result.key exists in { url, key }
@@ -602,7 +731,7 @@ export const uploadMedia = async (req: AuthRequest, res: Response): Promise<void
       size: req.file.size
     });
   } catch (error: any) {
-    try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
+    try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch { }
     res.status(500).json({ message: error.message });
   }
 };
@@ -614,7 +743,7 @@ export const uploadMedia = async (req: AuthRequest, res: Response): Promise<void
 const EDIT_WINDOW_MS = 4 * 60 * 1000;
 
 export const editMessage = async (req: AuthRequest, res: Response): Promise<void> => {
-  const { content } = req.body;
+  const { content, envelopes, ciphertext, is_encrypted } = req.body;
   const { messageId } = req.params;
 
   try {
@@ -632,12 +761,23 @@ export const editMessage = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    const updateFields: any = {
+      content: msg.is_encrypted ? '' : (content || ''),
+      $push: { edit_history: { content: msg.is_encrypted ? '🔒 Encrypted message' : msg.content, editedAt: new Date() } }
+    };
+    if (is_encrypted !== undefined) {
+      updateFields.is_encrypted = is_encrypted;
+    }
+    if (Array.isArray(envelopes) && envelopes.length > 0) {
+      updateFields.envelopes = envelopes;
+    }
+    if (ciphertext) {
+      updateFields.ciphertext = ciphertext;
+    }
+
     const updated = await Message.findByIdAndUpdate(
       messageId,
-      {
-        content,
-        $push: { edit_history: { content: msg.content, editedAt: new Date() } }
-      },
+      updateFields,
       { returnDocument: 'after' }
     ).populate('sender', 'full_name username avatar');
 

@@ -146,7 +146,7 @@ const MessageSchema: Schema<IMessage> = new Schema(
     },
     is_forwarded: { type: Boolean, default: false },
     is_announcement: { type: Boolean, default: false },
-    is_encrypted: { type: Boolean, default: false },
+    is_encrypted: { type: Boolean, default: true },
     is_pinned: { type: Boolean, default: false },
     client_id: { type: String },
     brainQuestionRef: { type: Boolean, default: false },

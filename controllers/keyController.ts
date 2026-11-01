@@ -3,8 +3,11 @@ import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Device } from '../models/device';
 import { OneTimePreKey } from '../models/preKeyBundle';
+import { OneTimeKyberPreKey } from '../models/oneTimeKyberPreKey';
 import { SenderKeyDistribution } from '../models/senderKeyDistribution';
 import { KeyBackup } from '../models/keyBackup';
+import { Conversation } from '../models/conversations';
+import { getIO } from '../utils/socket';
 
 export interface AuthRequest extends Request {
   user?: any;
@@ -34,40 +37,85 @@ export const registerDevice = async (req: AuthRequest, res: Response): Promise<v
     const {
       deviceId, registrationId, identityKey,
       signedPreKey, kyberPreKey, oneTimePreKeys,
-      name, platform,
+      name, platform, protocol,
     } = req.body || {};
 
+    const isWebEcdh = protocol === 'web-ecdh-v1';
+    const isMobileNacl = protocol === 'mobile-nacl-v1';
+    const knownProtocol = isWebEcdh || isMobileNacl;
     if (!deviceId || typeof registrationId !== 'number' || !identityKey ||
-        !signedPreKey?.keyId || !signedPreKey?.publicKey || !signedPreKey?.signature) {
+        (!knownProtocol && (!signedPreKey?.keyId || !signedPreKey?.publicKey || !signedPreKey?.signature))) {
       res.status(400).json({ message: 'deviceId, registrationId, identityKey and a signed prekey are required' });
       return;
     }
 
+    // Housekeeping: Cap each user at 5 active devices
+    const activeCount = await Device.countDocuments({
+      userId,
+      $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
+      deviceId: { $ne: deviceId },
+    });
+    if (activeCount >= 5) {
+      res.status(400).json({ message: 'Maximum 5 active devices per user reached. Please revoke an unused device.' });
+      return;
+    }
+
+    // Verify prekey signature for Signal protocol
+    if (protocol === 'signal' && signedPreKey?.signature) {
+      try {
+        const idPub = Buffer.from(identityKey, 'base64');
+        const spkPub = Buffer.from(signedPreKey.publicKey, 'base64');
+        const spkSig = Buffer.from(signedPreKey.signature, 'base64');
+        if (idPub.length === 32 && spkSig.length === 64) {
+          const nacl = await import('tweetnacl');
+          const ok = nacl.default.sign.detached.verify(new Uint8Array(spkPub), new Uint8Array(spkSig), new Uint8Array(idPub));
+          if (!ok) {
+            res.status(400).json({ message: 'Prekey signature invalid' });
+            return;
+          }
+        }
+      } catch (err) {
+        console.warn('[KeyController] Signature verification error:', err);
+      }
+    }
+
+    // The web client uses a standards-based ECDH transport envelope; the mobile
+    // client uses TweetNaCl X25519. Both only store the public identity key —
+    // private keys never leave the device. Signal clients supply a full signed prekey.
+    const effectiveSignedPreKey = signedPreKey || {
+      keyId: 1,
+      publicKey: identityKey,
+      signature: isWebEcdh ? 'web-ecdh-v1' : 'mobile-nacl-v1',
+    };
+
     const device = await Device.findOneAndUpdate(
       { userId, deviceId },
       {
-        userId,
-        deviceId,
-        registrationId,
-        identityKey,
-        signedPreKey: {
-          keyId: signedPreKey.keyId,
-          publicKey: signedPreKey.publicKey,
-          signature: signedPreKey.signature,
-          createdAt: new Date(),
-        },
-        ...(kyberPreKey?.keyId && kyberPreKey?.publicKey ? {
-          kyberPreKey: {
-            keyId: kyberPreKey.keyId,
-            publicKey: kyberPreKey.publicKey,
-            signature: kyberPreKey.signature,
+        $set: {
+          userId,
+          deviceId,
+          registrationId,
+          identityKey,
+          signedPreKey: {
+            keyId: effectiveSignedPreKey.keyId,
+            publicKey: effectiveSignedPreKey.publicKey,
+            signature: effectiveSignedPreKey.signature,
             createdAt: new Date(),
           },
-        } : {}),
-        name: name || '',
-        platform,
-        lastSeenAt: new Date(),
-        revokedAt: undefined,
+          ...(kyberPreKey?.keyId && kyberPreKey?.publicKey ? {
+            kyberPreKey: {
+              keyId: kyberPreKey.keyId,
+              publicKey: kyberPreKey.publicKey,
+              signature: kyberPreKey.signature,
+              createdAt: new Date(),
+            },
+          } : {}),
+          name: name || '',
+          platform,
+          protocol: isWebEcdh ? 'web-ecdh-v1' : isMobileNacl ? 'mobile-nacl-v1' : 'signal',
+          lastSeenAt: new Date(),
+        },
+        $unset: { revokedAt: 1 },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
@@ -90,8 +138,11 @@ export const listDevices = async (req: AuthRequest, res: Response): Promise<void
   try {
     const userId = String(req.params.userId);
     if (!mongoose.Types.ObjectId.isValid(userId)) { res.status(400).json({ message: 'Invalid userId' }); return; }
-    const devices = await Device.find({ userId, revokedAt: { $exists: false } })
-      .select('deviceId registrationId identityKey platform name isBrain lastSeenAt')
+    const devices = await Device.find({
+      userId,
+      $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
+    })
+      .select('deviceId registrationId identityKey platform protocol name isBrain lastSeenAt createdAt')
       .lean();
     res.status(200).json({ devices });
   } catch (error: any) {
@@ -111,6 +162,18 @@ export const revokeDevice = async (req: AuthRequest, res: Response): Promise<voi
     );
     if (!device) { res.status(404).json({ message: 'Device not found' }); return; }
     await OneTimePreKey.deleteMany({ userId, deviceId });
+    await OneTimeKyberPreKey.deleteMany({ userId, deviceId });
+
+    // Emit devices_changed event to peers who share a chat with this user
+    try {
+      const convos = await Conversation.find({ users: userId }).select('users').lean();
+      const peerIds = [...new Set(convos.flatMap(c => (c.users || []).map((u: any) => String(u))))];
+      const io = req.io || getIO();
+      for (const peerId of peerIds) {
+        io.to(`user:${peerId}`).emit('devices_changed', { userId: String(userId), revokedDeviceId: deviceId });
+      }
+    } catch {}
+
     res.status(200).json({ message: 'Device revoked' });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
@@ -132,7 +195,10 @@ export const getPreKeyBundle = async (req: AuthRequest, res: Response): Promise<
     const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
     if (!mongoose.Types.ObjectId.isValid(userId)) { res.status(400).json({ message: 'Invalid userId' }); return; }
 
-    const query: any = { userId, revokedAt: { $exists: false } };
+    const query: any = {
+      userId,
+      $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
+    };
     if (deviceId) query.deviceId = deviceId;
     const devices = await Device.find(query).lean();
     if (!devices.length) { res.status(404).json({ message: 'No devices for user' }); return; }
@@ -144,6 +210,10 @@ export const getPreKeyBundle = async (req: AuthRequest, res: Response): Promise<
         { userId, deviceId: d.deviceId },
         { sort: { createdAt: 1 } }
       ).lean();
+      const kyberOtp = await OneTimeKyberPreKey.findOneAndDelete(
+        { userId, deviceId: d.deviceId },
+        { sort: { createdAt: 1 } }
+      ).lean();
       bundles.push({
         deviceId: d.deviceId,
         registrationId: d.registrationId,
@@ -151,6 +221,7 @@ export const getPreKeyBundle = async (req: AuthRequest, res: Response): Promise<
         signedPreKey: d.signedPreKey,
         kyberPreKey: d.kyberPreKey || null,
         oneTimePreKey: otp ? { keyId: otp.keyId, publicKey: otp.publicKey } : null,
+        oneTimeKyberPreKey: kyberOtp ? { keyId: kyberOtp.keyId, publicKey: kyberOtp.publicKey } : null,
       });
     }
 

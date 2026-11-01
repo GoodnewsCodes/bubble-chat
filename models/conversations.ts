@@ -40,6 +40,8 @@ export interface IConversation extends Document {
   // record the epoch that encrypted them; the Brain is a sender-key recipient for
   // org/group chats only (DMs never carry sender keys, so they stay private).
   keyEpoch?: number;
+  epoch?: number;
+  brainOptIn?: boolean;
 
   createdAt: Date;
   updatedAt: Date;
@@ -144,6 +146,8 @@ const ConversationSchema: Schema<IConversation> = new Schema(
 
     // E2EE sender-key generation (see IConversation). Starts at 1 on first key.
     keyEpoch: { type: Number, default: 1 },
+    epoch: { type: Number, default: 0 },
+    brainOptIn: { type: Boolean, default: false },
   },
   {
     timestamps: true,

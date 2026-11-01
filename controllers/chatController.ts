@@ -48,6 +48,9 @@ const formatUser = async (u: any) => {
     // Encryption
     publicKey: u.publicKey || null,
 
+    // Bot flag
+    is_bot: u.is_bot ?? false,
+
     createdAt: u.createdAt || null,
     updatedAt: u.updatedAt || null,
   };
@@ -100,6 +103,11 @@ export const formatConversation = async (c: any, userId?: any) => {
     // is already visible to every participant in-thread, so nothing leaks.
     content: c.latestMessage.content || null,
     is_encrypted: c.latestMessage.is_encrypted ?? false,
+    crypto_version: c.latestMessage.crypto_version ?? 0,
+    ciphertext: c.latestMessage.ciphertext || null,
+    envelopes: Array.isArray(c.latestMessage.envelopes) ? c.latestMessage.envelopes : [],
+    clientId: c.latestMessage.client_id || null,
+    client_id: c.latestMessage.client_id || null,
     mediaUrl: c.latestMessage.mediaUrl || null,
     mediaType: c.latestMessage.mediaType || null,
     message_type: c.latestMessage.message_type || 'text',
@@ -199,6 +207,16 @@ export const accessChat = async (req: AuthRequest, res: Response): Promise<void>
         populate: { path: 'sender', select: 'full_name username avatar email uniqueTag status_message isOnline is_bot' },
       });
 
+    if (full && !full.latestMessage) {
+      const newest = await Message.findOne({ chat: convoId, deletedFor: { $ne: req.user._id } })
+        .sort({ createdAt: -1 })
+        .populate('sender', 'full_name username avatar email uniqueTag status_message isOnline is_bot');
+      if (newest) {
+        (full as any).latestMessage = newest;
+        Conversation.findByIdAndUpdate(convoId, { latestMessage: newest._id }).catch(() => {});
+      }
+    }
+
     const formatted = await formatConversation(full, req.user._id);
 
     // Only broadcast a DM into both users' chat lists once it actually belongs
@@ -267,6 +285,35 @@ export const fetchChats = async (req: AuthRequest, res: Response): Promise<void>
         populate: { path: 'sender', select: 'full_name username avatar email uniqueTag is_bot' },
       })
       .sort({ updatedAt: -1 });
+
+    // Ensure conversations with existing traffic have their newest actual message populated
+    // rather than falling back to null or generic hello boilerplate.
+    const isHelloBoilerplate = (m: any) => {
+      if (!m) return true;
+      if (m.mediaUrl || m.message_type === 'call' || m.message_type === 'image' || m.message_type === 'voice' || m.message_type === 'file' || m.message_type === 'video') return false;
+      const txt = typeof m.content === 'string' ? m.content.trim() : '';
+      return /^(hello|hey|hi|say hello!?)\s*([👋.,!?-]*)$/i.test(txt);
+    };
+
+    await Promise.all(
+      rawResults.map(async (c: any) => {
+        if (!c.latestMessage || isHelloBoilerplate(c.latestMessage)) {
+          try {
+            const newest = await Message.findOne({
+              chat: c._id,
+              deletedFor: { $ne: userObjectId },
+              content: { $not: /^(hello|hey|hi|say hello!?)\s*([👋.,!?-]*)$/i },
+            })
+              .sort({ createdAt: -1 })
+              .populate('sender', 'full_name username avatar email uniqueTag is_bot');
+            if (newest) {
+              (c as any).latestMessage = newest;
+              Conversation.findByIdAndUpdate(c._id, { latestMessage: newest._id }).catch(() => {});
+            }
+          } catch {}
+        }
+      })
+    );
 
     // Surfacing rule (mirrors mobile + web "All chats"): a 1:1 DM only belongs in
     // the chat list if it has actual messages OR the other person is an explicit
@@ -582,7 +629,7 @@ export const removeFromGroup = async (req: AuthRequest, res: Response): Promise<
   try {
     const updated = await Conversation.findByIdAndUpdate(
       chatId,
-      { $pull: { users: userId } },
+      { $pull: { users: userId }, $inc: { epoch: 1, keyEpoch: 1 } },
       { returnDocument: 'after' }
     )
       .populate('users', '-password -refreshToken -privateKey')
@@ -601,6 +648,7 @@ export const removeFromGroup = async (req: AuthRequest, res: Response): Promise<
       updated.users.forEach((u: any) => {
         io.to(String(u._id || u)).emit('chat_updated', formattedConv);
       });
+      io.to(String(chatId)).emit('group_epoch_changed', { chatId: String(chatId), epoch: updated.epoch ?? updated.keyEpoch ?? 1 });
       io.to(String(userId)).emit('chat_deleted', { chatId: String(chatId), userId: String(userId) });
     } catch (socketErr) {
       console.error('Socket emit chat_updated (removeFromGroup) failed:', socketErr);
@@ -788,6 +836,18 @@ export const getChatById = async (req: AuthRequest, res: Response): Promise<void
       });
 
     if (!convo) { res.status(404).json({ message: 'Conversation not found' }); return; }
+
+    if (!convo.latestMessage) {
+      try {
+        const newest = await Message.findOne({ chat: chatId, deletedFor: { $ne: userId } })
+          .sort({ createdAt: -1 })
+          .populate('sender', 'full_name username avatar email uniqueTag is_bot');
+        if (newest) {
+          convo.latestMessage = newest;
+          Conversation.findByIdAndUpdate(chatId, { latestMessage: newest._id }).catch(() => {});
+        }
+      } catch {}
+    }
 
     const isParticipant = convo.users.some((u: any) => String(u._id || u) === String(userId));
     if (!isParticipant) {

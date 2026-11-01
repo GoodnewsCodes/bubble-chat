@@ -7,6 +7,16 @@ import { assertCriticalEnv } from './utils/envCheck';
 assertCriticalEnv();
 
 import express, { Request, Response } from 'express';
+import dns from 'dns';
+
+// Ensure reliable DNS resolution for MongoDB Atlas SRV/TXT records (fixes macOS/router ESERVFAIL)
+try {
+  dns.setDefaultResultOrder('ipv4first');
+  dns.setServers(['8.8.8.8', '1.1.1.1']);
+} catch {
+  // Ignored if custom DNS servers cannot be set
+}
+
 import path from 'path';
 import swaggerUi from 'swagger-ui-express';
 import swaggerJsdoc from 'swagger-jsdoc';
@@ -371,11 +381,39 @@ app.get('/status', (req: Request, res: Response) => {
 
 const mongoURI = process.env.MONGODB_URI || 'mongodb://localhost:27017/bubble-chat';
 
+const customDnsLookup: mongoose.ConnectOptions['lookup'] = (
+  hostname: string,
+  options: any,
+  callback?: any
+) => {
+  const cb = typeof options === 'function' ? options : callback;
+  const opts = typeof options === 'object' ? options : {};
+
+  if (!hostname || hostname === 'localhost' || hostname === '127.0.0.1') {
+    return dns.lookup(hostname, opts, cb);
+  }
+
+  dns.resolve4(hostname, (err, addresses) => {
+    if (!err && addresses && addresses.length > 0) {
+      if (opts.all) {
+        return cb(null, addresses.map(addr => ({ address: addr, family: 4 })));
+      }
+      return cb(null, addresses[0], 4);
+    }
+    dns.lookup(hostname, opts, cb);
+  });
+};
+
 let dbConnectingPromise: Promise<typeof mongoose> | null = null;
 export const connectDB = async () => {
   if (mongoose.connection.readyState >= 1) return;
   if (!dbConnectingPromise) {
-    dbConnectingPromise = mongoose.connect(mongoURI, { family: 4 });
+    dbConnectingPromise = mongoose.connect(mongoURI, {
+      lookup: customDnsLookup,
+    }).catch((err) => {
+      dbConnectingPromise = null;
+      throw err;
+    });
   }
   await dbConnectingPromise;
 };
