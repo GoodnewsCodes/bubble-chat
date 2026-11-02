@@ -13,6 +13,7 @@ import mongoose from 'mongoose';
 import { queryVectors, hasPinecone } from '../utils/pinecone';
 import { generateEmbedding } from '../utils/embeddings';
 import { Organization } from '../models/organizations';
+import { encryptText, decryptText } from '../utils/encryption';
 
 // ─── Message text resolution ─────────────────────────────────────────────────
 // E2EE removed: messages are plaintext. DM content, however, stays off-limits to
@@ -228,10 +229,11 @@ const retrieveOrgContext = async (
 
     if (orgDocs.length === 0) return { context: '', docsFound: 0 };
 
-    // Format for DeepSeek context window — include actual content (capped per doc)
+    // Format for DeepSeek context window — include actual content (capped per doc, decrypted)
     const contextText = orgDocs
       .map((doc: any) => {
-        const contentSnippet = doc.content?.substring(0, 2000) || 'No content';
+        const plain = decryptText(doc.content);
+        const contentSnippet = plain?.substring(0, 2000) || 'No content';
         return `--- [DOC: ${doc.title}] (Dept: ${doc.department}, Tags: ${(doc.tags || []).join(', ')}) ---\n${contentSnippet}`;
       })
       .join('\n\n');
@@ -1193,7 +1195,12 @@ export const getOrgDoc = async (req: Request, res: Response): Promise<void> => {
     const doc = await OrgDocument.findOne({ _id: req.params.id, ...accessFilter }).lean();
     if (!doc) { res.status(404).json({ error: 'Document not found or access denied.' }); return; }
 
-    res.status(200).json({ doc });
+    const decryptedDoc = {
+      ...doc,
+      content: doc.content ? decryptText(doc.content) : doc.content,
+    };
+
+    res.status(200).json({ doc: decryptedDoc });
   } catch (error: any) {
     res.status(500).json({ error: 'Failed to fetch org document.' });
   }
@@ -1215,7 +1222,7 @@ export const createOrgDoc = async (req: Request, res: Response): Promise<void> =
 
     const doc = await OrgDocument.create({
       title: title.trim(),
-      content: content.trim(),
+      content: encryptText(content.trim()),
       department: department?.toLowerCase() || 'general',
       accessLevel: accessLevel || 'public',
       tags: Array.isArray(tags) ? tags.map((t: string) => t.toLowerCase().trim()) : [],
@@ -1266,7 +1273,7 @@ export const updateOrgDoc = async (req: Request, res: Response): Promise<void> =
       { _id: req.params.id, createdBy: userId },
       {
         ...(title && { title: title.trim() }),
-        ...(content && { content: content.trim() }),
+        ...(content && { content: encryptText(content.trim()) }),
         ...(department && { department: department.toLowerCase() }),
         ...(accessLevel && { accessLevel }),
         ...(tags && { tags: tags.map((t: string) => t.toLowerCase().trim()) }),

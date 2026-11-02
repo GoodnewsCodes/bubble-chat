@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import { OrgDocument } from '../models/orgDocument';
 import { chunkText, generateEmbedding, embeddingsConfigured } from './embeddings';
 import { upsertVectors, hasPinecone } from './pinecone';
+import { encryptText, decryptText } from './encryption';
 
 /**
  * The single source of truth for putting text into the Workspace Brain.
@@ -116,7 +117,7 @@ export const ingestToBrain = async (params: IngestToBrainParams): Promise<Ingest
 
     const doc = await OrgDocument.create({
         title,
-        content,
+        content: encryptText(content), // Encrypted at rest in MongoDB
         department,
         accessLevel,
         createdBy,
@@ -167,7 +168,7 @@ export const reembedFailedDocs = async (limit = 10): Promise<number> => {
             const org = await Organization.findById(doc.organizationId).select('pineconeNamespace');
             if (!org) continue;
             const namespace = (org as any).pineconeNamespace || `org-${org._id}`;
-            const chunks = chunkText(doc.content, 500, 100);
+            const chunks = chunkText(decryptText(doc.content), 500, 100);
             const createdAtTs = doc.createdAt.getTime();
             const vectors = [];
             const ids: string[] = [];

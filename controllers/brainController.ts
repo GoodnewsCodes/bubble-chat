@@ -10,6 +10,7 @@ import { upsertVectors, hasPinecone } from '../utils/pinecone';
 import { transcribeAudio } from '../utils/whisperService';
 import { resolveUserOrg } from '../utils/orgResolver';
 import { updateExpertiseRadar } from './continuityController';
+import { encryptText } from '../utils/encryption';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 import OpenAI from 'openai';
@@ -346,10 +347,10 @@ export const ingest = async (req: Request, res: Response): Promise<any> => {
           }
         }
 
-        // Save OrgDocument
+        // Save OrgDocument (encrypted at rest)
         const doc = await OrgDocument.create({
           title: finalTitle,
-          content: extractedText,
+          content: encryptText(extractedText),
           department,
           accessLevel: 'public',
           createdBy: userId,
