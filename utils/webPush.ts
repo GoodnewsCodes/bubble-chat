@@ -67,8 +67,8 @@ export const sendWebPushNotification = async (
   try {
     await webpush.sendNotification(subscription, JSON.stringify(payload));
   } catch (err: any) {
-    // 404 / 410 = subscription no longer valid; surface so caller can prune DB.
-    if (err?.statusCode === 410 || err?.statusCode === 404) {
+    // 404 / 410 = subscription no longer valid; 400 / 401 / 403 = key mismatch or stale subscription
+    if (err?.statusCode === 410 || err?.statusCode === 404 || err?.statusCode === 400 || err?.statusCode === 401 || err?.statusCode === 403) {
       throw new Error('SUBSCRIPTION_EXPIRED');
     }
     throw err;
