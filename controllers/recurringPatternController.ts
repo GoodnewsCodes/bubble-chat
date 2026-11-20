@@ -206,7 +206,7 @@ export const dismissPattern = async (req: Request, res: Response) => {
     const pattern = await RecurringPattern.findOneAndUpdate(
       { _id: id, userId },
       { status: 'dismissed' },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!pattern) return res.status(404).json({ error: 'Pattern not found' });
 

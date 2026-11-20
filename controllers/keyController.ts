@@ -117,7 +117,7 @@ export const registerDevice = async (req: AuthRequest, res: Response): Promise<v
         },
         $unset: { revokedAt: 1 },
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
     );
 
     // Seed the one-time prekey pool. Re-register replaces the pool for this device.
@@ -158,7 +158,7 @@ export const revokeDevice = async (req: AuthRequest, res: Response): Promise<voi
     const device = await Device.findOneAndUpdate(
       { userId, deviceId },
       { revokedAt: new Date() },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!device) { res.status(404).json({ message: 'Device not found' }); return; }
     await OneTimePreKey.deleteMany({ userId, deviceId });
@@ -246,7 +246,7 @@ export const rotateSignedPreKey = async (req: AuthRequest, res: Response): Promi
     if (kyberPreKey?.keyId && kyberPreKey?.publicKey) {
       update.kyberPreKey = { keyId: kyberPreKey.keyId, publicKey: kyberPreKey.publicKey, signature: kyberPreKey.signature, createdAt: new Date() };
     }
-    const device = await Device.findOneAndUpdate({ userId, deviceId }, update, { new: true });
+    const device = await Device.findOneAndUpdate({ userId, deviceId }, update, { returnDocument: 'after' });
     if (!device) { res.status(404).json({ message: 'Device not found' }); return; }
     res.status(200).json({ message: 'Signed prekey rotated' });
   } catch (error: any) {
@@ -384,7 +384,7 @@ export const putBackup = async (req: AuthRequest, res: Response): Promise<void> 
         attemptCount: 0,      // a fresh backup resets brute-force state
         lockedUntil: undefined,
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
     );
     res.status(201).json({ message: 'Backup stored', version });
   } catch (error: any) {

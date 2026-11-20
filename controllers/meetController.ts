@@ -59,7 +59,7 @@ export const updateCallLog = async (req: Request, res: Response) => {
     const log = await CallLog.findOneAndUpdate(
       { _id: id, user: userId },
       { $set: update },
-      { new: true }
+      { returnDocument: 'after' }
     ).lean();
 
     if (!log) return res.status(404).json({ message: 'Call log not found or access denied.' });

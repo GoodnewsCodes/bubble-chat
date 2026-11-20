@@ -268,7 +268,7 @@ export const setContactNickname = async (req: AuthRequest, res: Response): Promi
       ? { $set: { [`contactNicknames.${contactId}`]: trimmed } }
       : { $unset: { [`contactNicknames.${contactId}`]: '' } };
 
-    const user = await User.findByIdAndUpdate(req.user._id, update, { new: true }).select('contactNicknames');
+    const user = await User.findByIdAndUpdate(req.user._id, update, { returnDocument: 'after' }).select('contactNicknames');
 
     res.status(200).json({
       message: trimmed ? 'Nickname saved successfully.' : 'Nickname cleared successfully.',
