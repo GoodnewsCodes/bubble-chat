@@ -33,6 +33,8 @@ export interface BucketConfig {
   allBuckets: string[];
   bucketCredentials: Record<string, BucketCredentials>;
   bucketWeights: Record<string, number>;
+  /** Per-bucket soft capacity in bytes (0 / missing = unlimited). */
+  bucketMaxBytes: Record<string, number>;
   primaryBucket: string;
   strategy: 'round-robin' | 'least-in-flight' | 'weighted' | 'random';
 }
@@ -46,7 +48,21 @@ export interface BucketConfig {
  * 4. Multi-account JSON: FILEBASE_BUCKET_CREDENTIALS='{"old-bucket": {"accessKey": "...", "secretKey": "..."}}'
  * 5. Environment variables: FILEBASE_ACCESS_KEY_MY_BUCKET=...
  */
+let cachedBucketConfig: BucketConfig | null = null;
+
+/** Clears the memoized bucket config (tests / hot env reloads). */
+export const resetBucketConfigCache = (): void => {
+  cachedBucketConfig = null;
+};
+
 export const getBucketConfig = (): BucketConfig => {
+  if (!cachedBucketConfig) cachedBucketConfig = parseBucketConfig();
+  return cachedBucketConfig;
+};
+
+const GB = 1024 * 1024 * 1024;
+
+const parseBucketConfig = (): BucketConfig => {
   const defaultAccessKey = (process.env.FILEBASE_ACCESS_KEY || '').trim();
   const defaultSecretKey = (process.env.FILEBASE_SECRET_KEY || '').trim();
 
@@ -62,6 +78,8 @@ export const getBucketConfig = (): BucketConfig => {
 
   const bucketCredentials: Record<string, BucketCredentials> = {};
   const bucketWeights: Record<string, number> = {};
+  const bucketMaxBytes: Record<string, number> = {};
+  const defaultMaxGb = parseFloat(process.env.FILEBASE_BUCKET_MAX_GB || '');
 
   // Parse JSON credentials if provided
   if (rawCredentialsEnv) {
@@ -78,6 +96,10 @@ export const getBucketConfig = (): BucketConfig => {
           if (typeof weight === 'number' && weight > 0) {
             bucketWeights[bName.trim()] = weight;
           }
+          const maxGb = (creds as any).maxGb;
+          if (typeof maxGb === 'number' && maxGb > 0) {
+            bucketMaxBytes[bName.trim()] = maxGb * GB;
+          }
         }
       }
     } catch (e) {
@@ -89,13 +111,21 @@ export const getBucketConfig = (): BucketConfig => {
     let trimmed = spec.trim();
     if (!trimmed) return '';
 
-    // Check for inline weight: bucket:weight=2
-    if (trimmed.includes(':weight=')) {
-      const [namePart, weightPart] = trimmed.split(':weight=');
-      trimmed = namePart.trim();
-      const parsedWeight = parseInt(weightPart, 10);
-      if (!isNaN(parsedWeight) && parsedWeight > 0) {
-        bucketWeights[trimmed] = parsedWeight;
+    // Inline options: bucket:weight=2 and/or bucket:max=4.5 (GB), in any order
+    const optionRe = /:(weight|max)=([0-9.]+)/g;
+    let m: RegExpExecArray | null;
+    const options: Array<[string, string]> = [];
+    while ((m = optionRe.exec(trimmed)) !== null) options.push([m[1], m[2]]);
+    if (options.length > 0) {
+      trimmed = trimmed.replace(optionRe, '').trim();
+      for (const [kind, raw] of options) {
+        if (kind === 'weight') {
+          const w = parseInt(raw, 10);
+          if (!isNaN(w) && w > 0) bucketWeights[trimmed.split(':')[0].trim()] = w;
+        } else {
+          const gb = parseFloat(raw);
+          if (!isNaN(gb) && gb > 0) bucketMaxBytes[trimmed.split(':')[0].trim()] = gb * GB;
+        }
       }
     }
 
@@ -145,13 +175,22 @@ export const getBucketConfig = (): BucketConfig => {
     if (!bucketWeights[bName]) {
       bucketWeights[bName] = 1;
     }
+    if (!bucketMaxBytes[bName] && defaultMaxGb > 0) {
+      bucketMaxBytes[bName] = defaultMaxGb * GB;
+    }
     if (!bucketCredentials[bName]) {
       const envKeySuffix = bName.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase();
       const envAccess = process.env[`FILEBASE_ACCESS_KEY_${envKeySuffix}`]?.trim();
       const envSecret = process.env[`FILEBASE_SECRET_KEY_${envKeySuffix}`]?.trim();
 
+      const fbAccess = (process.env.FILEBASE_FALLBACK_ACCESS_KEY || '').trim();
+      const fbSecret = (process.env.FILEBASE_FALLBACK_SECRET_KEY || '').trim();
+
       if (envAccess && envSecret) {
         bucketCredentials[bName] = { accessKeyId: envAccess, secretAccessKey: envSecret };
+      } else if (!resolvedActive.includes(bName) && fbAccess && fbSecret) {
+        // Read-only fallback buckets may live in a different Filebase account
+        bucketCredentials[bName] = { accessKeyId: fbAccess, secretAccessKey: fbSecret };
       } else if (defaultAccessKey && defaultSecretKey) {
         bucketCredentials[bName] = { accessKeyId: defaultAccessKey, secretAccessKey: defaultSecretKey };
       }
@@ -164,6 +203,7 @@ export const getBucketConfig = (): BucketConfig => {
     allBuckets,
     bucketCredentials,
     bucketWeights,
+    bucketMaxBytes,
     primaryBucket,
     strategy,
   };
@@ -210,6 +250,7 @@ interface BucketHealth {
   lastFailureTime: number;
   circuitOpen: boolean;
   activeUploads: number;
+  cooldownMs: number;
 }
 
 class BucketLoadBalancer {
@@ -217,6 +258,9 @@ class BucketLoadBalancer {
   private roundRobinIndex = 0;
   private readonly FAILURE_THRESHOLD = 3;
   private readonly CIRCUIT_COOLDOWN_MS = 30 * 1000; // 30 seconds
+  private readonly QUOTA_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes for full / forbidden buckets
+  /** Bytes written per bucket by this process (seeded from Redis); drives capacity-aware selection. */
+  private usedBytes = new Map<string, number>();
 
   private getHealth(bucket: string): BucketHealth {
     let health = this.healthMap.get(bucket);
@@ -226,6 +270,7 @@ class BucketLoadBalancer {
         lastFailureTime: 0,
         circuitOpen: false,
         activeUploads: 0,
+        cooldownMs: this.CIRCUIT_COOLDOWN_MS,
       };
       this.healthMap.set(bucket, health);
     }
@@ -237,7 +282,7 @@ class BucketLoadBalancer {
     if (!health.circuitOpen) return true;
 
     // Check if cooldown window has elapsed (half-open state: allow trial)
-    if (Date.now() - health.lastFailureTime > this.CIRCUIT_COOLDOWN_MS) {
+    if (Date.now() - health.lastFailureTime > health.cooldownMs) {
       health.circuitOpen = false;
       health.consecutiveFailures = 0;
       return true;
@@ -255,6 +300,34 @@ class BucketLoadBalancer {
     health.activeUploads = Math.max(0, health.activeUploads - 1);
     health.consecutiveFailures = 0;
     health.circuitOpen = false;
+    health.cooldownMs = this.CIRCUIT_COOLDOWN_MS;
+  }
+
+  /** Records bytes stored in a bucket so capacity caps (FILEBASE_BUCKET_MAX_GB / bucket:max=) can skip full buckets. */
+  public recordBytes(bucket: string, bytes: number): void {
+    if (!bytes || bytes < 0) return;
+    this.usedBytes.set(bucket, (this.usedBytes.get(bucket) || 0) + bytes);
+    import('./redis')
+      .then(({ default: redis }) => redis.incrby(`storage:bytes:${bucket}`, Math.round(bytes)))
+      .catch(() => {});
+  }
+
+  public async loadUsage(buckets: string[]): Promise<void> {
+    try {
+      const { default: redis } = await import('./redis');
+      for (const b of buckets) {
+        const v = await redis.get(`storage:bytes:${b}`);
+        const n = v ? parseInt(v, 10) : 0;
+        if (n > (this.usedBytes.get(b) || 0)) this.usedBytes.set(b, n);
+      }
+    } catch {
+      // Redis optional
+    }
+  }
+
+  public isOverCapacity(bucket: string): boolean {
+    const max = getBucketConfig().bucketMaxBytes[bucket];
+    return !!max && (this.usedBytes.get(bucket) || 0) >= max;
   }
 
   public recordUploadFailure(bucket: string, error?: any): void {
@@ -263,17 +336,18 @@ class BucketLoadBalancer {
     health.consecutiveFailures++;
     health.lastFailureTime = Date.now();
 
-    const isFatalOrQuota =
+    const isQuota =
       error?.name === 'AccessDenied' ||
       error?.name === 'QuotaExceeded' ||
       error?.$metadata?.httpStatusCode === 403 ||
-      error?.$metadata?.httpStatusCode === 429 ||
-      health.consecutiveFailures >= this.FAILURE_THRESHOLD;
+      error?.$metadata?.httpStatusCode === 429;
 
-    if (isFatalOrQuota) {
+    if (isQuota || health.consecutiveFailures >= this.FAILURE_THRESHOLD) {
       health.circuitOpen = true;
+      // A full / forbidden bucket will not recover in seconds — back off much longer
+      health.cooldownMs = isQuota ? this.QUOTA_COOLDOWN_MS : this.CIRCUIT_COOLDOWN_MS;
       console.warn(
-        `⚠️ [BucketLoadBalancer] Circuit tripped for bucket "${bucket}" (${health.consecutiveFailures} consecutive failures). Isolated for 30s.`
+        `⚠️ [BucketLoadBalancer] Circuit tripped for bucket "${bucket}" (${health.consecutiveFailures} consecutive failures). Isolated for ${Math.round(health.cooldownMs / 1000)}s.`
       );
     }
   }
@@ -287,7 +361,8 @@ class BucketLoadBalancer {
     const { activeBuckets, strategy, bucketWeights } = getBucketConfig();
     if (activeBuckets.length <= 1) return [...activeBuckets];
 
-    const healthyBuckets = activeBuckets.filter(b => this.isHealthy(b));
+    // Skip tripped circuits and buckets over their configured capacity cap
+    const healthyBuckets = activeBuckets.filter(b => this.isHealthy(b) && !this.isOverCapacity(b));
     const pool = healthyBuckets.length > 0 ? healthyBuckets : activeBuckets;
 
     let chosenBucket: string;
@@ -326,12 +401,24 @@ class BucketLoadBalancer {
       }
     }
 
-    // Return chosen bucket first, followed by other pool members as automatic failovers
-    return [chosenBucket, ...activeBuckets.filter(b => b !== chosenBucket)];
+    // Chosen bucket first, then other healthy buckets, then tripped / full ones as last resorts
+    const rest = activeBuckets.filter(b => b !== chosenBucket);
+    const restHealthy = rest.filter(b => healthyBuckets.includes(b));
+    const restUnhealthy = rest.filter(b => !healthyBuckets.includes(b));
+    return [chosenBucket, ...restHealthy, ...restUnhealthy];
   }
 }
 
 export const bucketLoadBalancer = new BucketLoadBalancer();
+bucketLoadBalancer.loadUsage(getBucketConfig().activeBuckets).catch(() => {});
+
+const safeSize = (p: string): number => {
+  try {
+    return fs.statSync(p).size;
+  } catch {
+    return 0;
+  }
+};
 
 // ─── HIGH PERFORMANCE BUCKET RESOLUTION & CACHING ────────────────────────────
 const memoryBucketCache = new Map<string, { bucket: string; expiresAt: number }>();
@@ -466,8 +553,43 @@ export const resolveBucketForKey = async (
     return { bucket: cached, key: parsed.key, isExplicit: true };
   }
 
-  const { primaryBucket } = getBucketConfig();
+  const { primaryBucket, allBuckets } = getBucketConfig();
+  if (allBuckets.length > 1 && !parsed.key.startsWith('uploads/') && !parsed.key.startsWith('/uploads/')) {
+    const found = await probeBucketsForKey(parsed.key, allBuckets);
+    if (found) return { bucket: found, key: parsed.key, isExplicit: true };
+  }
   return { bucket: primaryBucket, key: parsed.key, isExplicit: false };
+};
+
+// Concurrent lookups of the same bare key share one probe
+const inflightProbes = new Map<string, Promise<string | null>>();
+
+/**
+ * Finds which bucket holds a bare key by HEAD-ing every bucket in parallel
+ * (first hit wins) instead of trying them one after another. Caches the winner.
+ */
+const probeBucketsForKey = (key: string, buckets: string[]): Promise<string | null> => {
+  const existing = inflightProbes.get(key);
+  if (existing) return existing;
+
+  const probe = (async () => {
+    try {
+      const winner = await Promise.any(
+        buckets.map(async bucket => {
+          await getS3ClientForBucket(bucket).send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+          return bucket;
+        })
+      );
+      setCachedBucket(key, winner).catch(() => {});
+      return winner;
+    } catch {
+      return null; // not in any bucket (or all probes failed)
+    } finally {
+      inflightProbes.delete(key);
+    }
+  })();
+  inflightProbes.set(key, probe);
+  return probe;
 };
 
 // ─── LOAD-BALANCED UPLOAD (FILEBASE ONLY) ────────────────────────────────────
@@ -540,6 +662,7 @@ export const uploadToFilebase = async (
       await upload.done();
 
       bucketLoadBalancer.recordUploadSuccess(targetBucket);
+      bucketLoadBalancer.recordBytes(targetBucket, Buffer.isBuffer(preparedData) ? preparedData.length : sourceFilePath ? safeSize(sourceFilePath) : 0);
       setCachedBucket(fileKey, targetBucket).catch(() => {});
 
       if (i > 0) {
@@ -728,6 +851,13 @@ export const streamS3Object = async (
       }
 
       const stream = response.Body as Readable;
+      // Destroy the S3 body if the client disconnects, and never leave an unhandled stream error
+      res.on('close', () => stream.destroy());
+      stream.on('error', err => {
+        console.error(`[Filebase] Stream error for key: ${key}`, err);
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy(err);
+      });
       stream.pipe(res);
       return;
     } catch (error: any) {
@@ -776,10 +906,11 @@ export const streamS3Object = async (
  * Delete an object across Filebase buckets with their respective credentials.
  */
 export const deleteFromFilebase = async (keyOrUrl: string): Promise<void> => {
-  const { bucket: explicitBucket, key } = await resolveBucketForKey(keyOrUrl);
+  const { bucket: resolvedBucket, key, isExplicit } = await resolveBucketForKey(keyOrUrl);
   const { allBuckets } = getBucketConfig();
 
-  const targets = explicitBucket ? [explicitBucket] : allBuckets;
+  // Unknown location → try every bucket; known location → just that one
+  const targets = isExplicit ? [resolvedBucket] : allBuckets;
   await Promise.allSettled(
     targets.map(bucket => {
       const client = getS3ClientForBucket(bucket);

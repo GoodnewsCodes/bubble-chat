@@ -5,7 +5,8 @@ const dns = require('dns');
 dns.setDefaultResultOrder('ipv4first');
 dns.setServers(['8.8.8.8', '1.1.1.1']);
 
-const MONGO_URI = 'mongodb+srv://ubidesmond31_db_user:0wVQbUi5joCpboK2@bubble.9mhg8zm.mongodb.net/?appName=Bubble';
+const MONGO_URI = process.env.MONGODB_URI;
+if (!MONGO_URI) throw new Error('MONGODB_URI is required');
 const PREFIX = 'enc:v1:';
 
 const secret =

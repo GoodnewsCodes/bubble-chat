@@ -288,7 +288,7 @@ export const deleteWorkspaceFile = async (req: AuthRequest, res: Response): Prom
     // Delete from Filebase across balanced / fallback buckets
     try {
       if (!file.isFolder && file.fileKey) {
-        await deleteFromFilebase(file.fileKey);
+        await deleteFromFilebase(file.fileUrl || file.fileKey);
       }
     } catch (e) {
       console.error('[Workspace] Filebase delete failed, removing DB record anyway:', e);
@@ -410,7 +410,7 @@ export const proxyWorkspaceFile = async (req: AuthRequest, res: Response): Promi
 
     const isDownload = req.query.download === 'true';
     const downloadName = isDownload ? file.originalName || file.name : undefined;
-    await streamS3Object(file.fileKey, res, downloadName);
+    await streamS3Object(file.fileUrl || file.fileKey, res, downloadName);
 
   } catch (err: any) {
     res.status(500).json({ message: err.message });

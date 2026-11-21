@@ -7,7 +7,7 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 
 async function run() {
     try {
-        const mongoUri = process.env.MONGO_URI || 'mongodb://localhost:27017/bubble';
+        const mongoUri = process.env.MONGODB_URI || process.env.MONGO_URI || 'mongodb://localhost:27017/bubble';
         await mongoose.connect(mongoUri);
         // console.log('Connected to MongoDB');
 

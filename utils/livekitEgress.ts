@@ -9,10 +9,8 @@ import {
   EncodedFileType,
   S3Upload,
 } from 'livekit-server-sdk';
-import { s3Client, extractKeyFromUrl, downloadS3ObjectToTempFile } from './filebase';
+import { bucketLoadBalancer, getBucketConfig, downloadS3ObjectToTempFile } from './filebase';
 import { transcribeAudio } from './whisperService';
-
-const BUCKET = process.env.FILEBASE_BUCKET as string;
 
 /**
  * LiveKit Egress is the room-recording feature that composites a call's audio and
@@ -54,18 +52,29 @@ export const startRoomAudioEgress = async (
   }
 
   // Deterministic, unique key under a meetings/ prefix.
-  const recordingKey = `meetings/${roomName}-${Date.now()}.ogg`;
+  const objectKey = `meetings/${roomName}-${Date.now()}.ogg`;
+
+  // Use the load balancer's pick (and that bucket's own credentials) instead of a single hardcoded bucket
+  const bucketConfig = getBucketConfig();
+  const bucket = bucketLoadBalancer.selectUploadCandidates()[0] || bucketConfig.primaryBucket;
+  const creds = bucketConfig.bucketCredentials[bucket];
+  if (!creds) {
+    console.warn(`[Egress] no Filebase credentials for bucket "${bucket}" — skipping.`);
+    return null;
+  }
+  // Persisted as "<bucket>/<key>" so later reads (Whisper download) go straight to the right bucket
+  const recordingKey = `${bucket}/${objectKey}`;
 
   try {
     const fileOutput = new EncodedFileOutput({
       fileType: EncodedFileType.OGG, // audio container; Whisper handles .ogg/.oga
-      filepath: recordingKey,
+      filepath: objectKey,
       output: {
         case: 's3',
         value: new S3Upload({
-          accessKey: process.env.FILEBASE_ACCESS_KEY as string,
-          secret: process.env.FILEBASE_SECRET_KEY as string,
-          bucket: BUCKET,
+          accessKey: creds.accessKeyId,
+          secret: creds.secretAccessKey,
+          bucket,
           endpoint: 'https://s3.filebase.com',
           region: 'us-east-1',
           forcePathStyle: true,

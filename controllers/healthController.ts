@@ -1,3 +1,4 @@
+import { dbHealth } from '../db/connections';
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 // Redis disabled
@@ -37,7 +38,8 @@ export const checkHealthDetailed = async (req: Request, res: Response) => {
       status: overallStatus,
       services: {
         database: {
-          status: dbStatus
+          status: dbStatus,
+          legacy: dbHealth().legacy
         },
         cache: {
           status: cacheStatus

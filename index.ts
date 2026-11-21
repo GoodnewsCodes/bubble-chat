@@ -21,6 +21,7 @@ import path from 'path';
 import swaggerUi from 'swagger-ui-express';
 import swaggerJsdoc from 'swagger-jsdoc';
 import mongoose from 'mongoose';
+import { connectDatabases, dbHealth } from './db/connections';
 import http from 'http';
 import cors from 'cors';
 import compression from 'compression';
@@ -374,49 +375,14 @@ app.get('/status', (req: Request, res: Response) => {
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     services: {
-      database: dbStatus
+      database: dbStatus,
+      legacyDatabase: dbHealth().legacy
     }
   });
 });
 
-const mongoURI = process.env.MONGODB_URI || 'mongodb://localhost:27017/bubble-chat';
-
-const customDnsLookup: mongoose.ConnectOptions['lookup'] = (
-  hostname: string,
-  options: any,
-  callback?: any
-) => {
-  const cb = typeof options === 'function' ? options : callback;
-  const opts = typeof options === 'object' ? options : {};
-
-  if (!hostname || hostname === 'localhost' || hostname === '127.0.0.1') {
-    return dns.lookup(hostname, opts, cb);
-  }
-
-  dns.resolve4(hostname, (err, addresses) => {
-    if (!err && addresses && addresses.length > 0) {
-      if (opts.all) {
-        return cb(null, addresses.map(addr => ({ address: addr, family: 4 })));
-      }
-      return cb(null, addresses[0], 4);
-    }
-    dns.lookup(hostname, opts, cb);
-  });
-};
-
-let dbConnectingPromise: Promise<typeof mongoose> | null = null;
-export const connectDB = async () => {
-  if (mongoose.connection.readyState >= 1) return;
-  if (!dbConnectingPromise) {
-    dbConnectingPromise = mongoose.connect(mongoURI, {
-      lookup: customDnsLookup,
-    }).catch((err) => {
-      dbConnectingPromise = null;
-      throw err;
-    });
-  }
-  await dbConnectingPromise;
-};
+// Two clusters: primary (new, all writes) + optional read-only legacy. See db/connections.ts
+export const connectDB = connectDatabases;
 
 // Middleware to ensure DB connection in serverless / per-request environment
 app.use(async (req, res, next) => {
