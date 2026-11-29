@@ -50,3 +50,6 @@ web-build/
 expo-env.d.ts
 
 >>>>>>> .gitignore
+
+# Atlas onboarding credentials
+atlas-credentials.env

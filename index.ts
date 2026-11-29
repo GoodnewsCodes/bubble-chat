@@ -381,7 +381,7 @@ app.get('/status', (req: Request, res: Response) => {
   });
 });
 
-// Two clusters: primary (new, all writes) + optional read-only legacy. See db/connections.ts
+// Two clusters: primary (all new data) + optional legacy (old data, read and edited in place, never copied). See db/connections.ts
 export const connectDB = connectDatabases;
 
 // Middleware to ensure DB connection in serverless / per-request environment

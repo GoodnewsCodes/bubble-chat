@@ -1,32 +1,33 @@
 import mongoose from 'mongoose';
-import type { Collection, Document } from 'mongodb';
-import { getLegacyDb } from './connections';
+import type { Document } from 'mongodb';
+import { getLegacyConnection } from './connections';
 
 /**
- * Read-through + lazy-copy from the LEGACY cluster into the PRIMARY one.
+ * Federated reads/writes across the PRIMARY (new) and LEGACY (old) clusters. Nothing is ever copied.
  *
- * Wraps `Query.prototype.exec`, so every existing `Model.find/findOne/update…` call site works unchanged.
- * Rule of thumb: legacy is only ever READ (through `legacyReader`, which exposes no write methods);
- * anything a request touches is first copied into primary, then the original query runs against primary.
+ * Wraps `Query.prototype.exec` and `Aggregate.prototype.exec`, so existing `Model.*` call sites work unchanged.
  *
- *  find / findOne     → copy any matching legacy docs missing from primary, then run the real query on primary
- *                       (so populate / select / lean / sort / pagination all behave normally)
- *  update* / findOneAnd* → promote the target doc into primary first, then write to primary
- *  delete*            → write a tombstone so the legacy copy can never be resurrected by a later read
- *  countDocuments     → primary count + legacy docs not yet in primary
+ *  find                 → run on both, merge (primary wins on duplicate _id), re-sort, then apply skip/limit
+ *  findOne              → primary first; legacy if primary has no match (both + compare when a sort is given)
+ *  countDocuments / estimatedDocumentCount → sum of both
+ *  distinct             → union of both
+ *  updateOne / replaceOne / findOneAndUpdate / findOneAndReplace / deleteOne / findOneAndDelete
+ *                       → applied in whichever cluster holds the matching doc (primary checked first);
+ *                         no match anywhere → primary (so upserts create NEW data in primary)
+ *  updateMany / deleteMany → applied in both clusters (upsert only in primary)
+ *  aggregate            → run on both; a trailing `$group` is re-combined by _id, otherwise results are concatenated
+ *  new docs (create / save of a new doc) → primary only
+ *  docs returned from legacy are legacy-model instances, so `doc.save()` / `doc.deleteOne()` write back to legacy
  *
- * Known gaps (documented, not hidden): `aggregate`, `distinct`, `Model.populate()` / `doc.populate()` and
- * `bulkWrite` are not wrapped. `populate()` inside a wrapped query promotes one level of refs.
+ * Known gaps: `bulkWrite`, `insertMany` (primary only, which is correct for new data), `Query.cursor()`,
+ * change streams, and aggregates whose result can't be merged after a trailing `$group` (e.g. `$sort`/`$limit`
+ * after the group) — those are concatenated, so a global sort/limit across both clusters is not guaranteed.
  */
 
-const TOMBSTONES = 'legacy_tombstones';
-const MAX_SCAN = parseInt(process.env.LEGACY_MAX_SCAN || '5000', 10);
 const READ_TIMEOUT_MS = parseInt(process.env.LEGACY_READ_TIMEOUT_MS || '3000', 10);
-const COPY_ON_READ = process.env.LEGACY_COPY_ON_READ !== 'false';
-
-const DEFAULT_SKIP = ['Otp', 'SecurityCode', 'PushToken', 'Device', 'OneTimePreKey', 'OneTimeKyberPreKey'];
 const skipModels = new Set(
-  (process.env.LEGACY_SKIP_MODELS ? process.env.LEGACY_SKIP_MODELS.split(',') : DEFAULT_SKIP)
+  (process.env.LEGACY_SKIP_MODELS || '')
+    .split(',')
     .map(s => s.trim())
     .filter(Boolean)
 );
@@ -34,127 +35,56 @@ const skipModels = new Set(
 type AnyQuery = any;
 type Model = mongoose.Model<any>;
 
-const SINGLE_WRITE_OPS = new Set(['updateOne', 'replaceOne', 'findOneAndUpdate', 'findOneAndReplace']);
-const SINGLE_DELETE_OPS = new Set(['deleteOne', 'findOneAndDelete', 'findOneAndRemove']);
+const SINGLE_WRITE_OPS = new Set([
+  'updateOne',
+  'replaceOne',
+  'findOneAndUpdate',
+  'findOneAndReplace',
+  'deleteOne',
+  'findOneAndDelete',
+  'findOneAndRemove',
+]);
+const WRAPPED_OPS = new Set([
+  'find',
+  'findOne',
+  'countDocuments',
+  'estimatedDocumentCount',
+  'distinct',
+  'updateMany',
+  'deleteMany',
+  ...SINGLE_WRITE_OPS,
+]);
 
-// ─── raw helpers ────────────────────────────────────────────────────────────
+// ─── helpers ────────────────────────────────────────────────────────────────
 
-const withTimeout = <T>(p: Promise<T>): Promise<T> =>
+const withTimeout = (p: Promise<any>): Promise<any> =>
   Promise.race([
     p,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error('legacy read timeout')), READ_TIMEOUT_MS)),
+    new Promise<any>((_, reject) => setTimeout(() => reject(new Error('legacy read timeout')), READ_TIMEOUT_MS)),
   ]);
 
-const primaryColl = (model: Model): Collection<Document> =>
-  (model.db as any).db.collection(model.collection.collectionName);
-
-/**
- * READ-ONLY view of a legacy collection. Deliberately exposes no insert/update/delete.
- */
-const legacyReader = (name: string) => {
-  const db = getLegacyDb();
-  if (!db) return null;
-  const coll = db.collection(name);
-  return {
-    ids: (filter: Document, sort: any, limit: number) =>
-      coll
-        .find(filter, { projection: { _id: 1 }, ...(sort ? { sort } : {}), limit })
-        .toArray()
-        .then(rows => rows.map(r => r._id)),
-    docs: (filter: Document) => coll.find(filter).toArray(),
-    one: (filter: Document, sort?: any) => coll.findOne(filter, sort ? { sort } : undefined),
-  };
+/** Same model (same schema, hooks, collection name) bound to the legacy connection. */
+const legacyModelFor = (model: Model): Model | null => {
+  const conn = getLegacyConnection();
+  if (!conn) return null;
+  return (conn.models[model.modelName] as Model) || conn.model(model.modelName, model.schema, model.collection.collectionName);
 };
 
-const idKey = (id: any): string => String(id);
+const isPrimaryModel = (model: Model | undefined): model is Model =>
+  !!model && model.db === mongoose.connection && !skipModels.has(model.modelName);
 
-const tombstonedSet = async (model: Model, ids: any[]): Promise<Set<string>> => {
-  if (ids.length === 0) return new Set();
-  const rows = await (model.db as any).db
-    .collection(TOMBSTONES)
-    .find({ c: model.collection.collectionName, id: { $in: ids } })
-    .toArray();
-  return new Set(rows.map((r: any) => idKey(r.id)));
-};
-
-const writeTombstones = async (model: Model, ids: any[]): Promise<void> => {
-  if (ids.length === 0) return;
-  const c = model.collection.collectionName;
-  await (model.db as any).db.collection(TOMBSTONES).bulkWrite(
-    ids.map(id => ({ updateOne: { filter: { c, id }, update: { $setOnInsert: { c, id } }, upsert: true } })),
-    { ordered: false }
-  );
-};
-
-/** Which of `ids` already exist in primary. */
-const existingInPrimary = async (model: Model, ids: any[]): Promise<Set<string>> => {
-  if (ids.length === 0) return new Set();
-  const rows = await primaryColl(model).find({ _id: { $in: ids } }, { projection: { _id: 1 } }).toArray();
-  return new Set(rows.map(r => idKey(r._id)));
-};
-
-/** Copies raw legacy docs into primary. `$setOnInsert` means a doc already in primary is never overwritten. */
-const copyToPrimary = async (model: Model, docs: Document[]): Promise<void> => {
-  if (docs.length === 0) return;
-  await primaryColl(model).bulkWrite(
-    docs.map(({ _id, ...rest }) => ({
-      updateOne: { filter: { _id }, update: { $setOnInsert: rest }, upsert: true },
-    })),
-    { ordered: false }
-  );
-};
-
-/**
- * Make sure legacy docs matching `filter` exist in primary (minus tombstoned / already present).
- * Returns the number copied.
- */
-const promoteMatching = async (
-  model: Model,
-  filter: Document,
-  opts: { sort?: any; limit?: number; refPaths?: string[] }
-): Promise<number> => {
-  const legacy = legacyReader(model.collection.collectionName);
-  if (!legacy) return 0;
-
-  const limit = Math.min(opts.limit ?? MAX_SCAN, MAX_SCAN);
-  const legacyIds = await withTimeout(legacy.ids(filter, opts.sort, limit));
-  if (legacyIds.length === 0) return 0;
-
-  const [inPrimary, dead] = await Promise.all([existingInPrimary(model, legacyIds), tombstonedSet(model, legacyIds)]);
-  const missing = legacyIds.filter(id => !inPrimary.has(idKey(id)) && !dead.has(idKey(id)));
-  if (missing.length === 0) return 0;
-
-  const docs = await withTimeout(legacy.docs({ _id: { $in: missing } }));
-  await copyToPrimary(model, docs);
-  if (opts.refPaths?.length) await promoteRefs(model, docs, opts.refPaths);
-  return docs.length;
-};
-
-/** One level of populate targets: copy referenced legacy docs so `populate()` doesn't come back null. */
-const promoteRefs = async (model: Model, docs: Document[], paths: string[]): Promise<void> => {
-  for (const path of paths) {
-    const schemaType: any = model.schema.path(path.split('.')[0]);
-    const ref =
-      schemaType?.options?.ref ||
-      schemaType?.options?.type?.[0]?.ref ||
-      schemaType?.caster?.options?.ref;
-    if (typeof ref !== 'string' || skipModels.has(ref) || !mongoose.models[ref]) continue;
-    const refModel = mongoose.models[ref] as Model;
-
-    const ids = new Set<any>();
-    for (const d of docs) {
-      const v = d[path.split('.')[0]];
-      for (const x of Array.isArray(v) ? v : [v]) if (x && typeof x === 'object' && x._bsontype === 'ObjectId') ids.add(x);
-    }
-    if (ids.size) await promoteMatching(refModel, { _id: { $in: [...ids] } }, {});
-  }
-};
-
-// ─── query wrapper ──────────────────────────────────────────────────────────
-
-const populatePaths = (q: AnyQuery): string[] => {
-  const p = q._mongooseOptions?.populate;
-  return p ? Object.keys(p) : [];
+/** Clone of `q` pointed at another model's collection. Never carries a session (it belongs to the primary client). */
+const retarget = (q: AnyQuery, target: Model, opts: { stripPopulate?: boolean } = {}): AnyQuery => {
+  const c = q.clone();
+  c.model = target;
+  c.schema = target.schema;
+  c.mongooseCollection = target.collection;
+  c.collection(target.collection);
+  c._mongooseOptions = { ...q._mongooseOptions };
+  if (opts.stripPopulate) delete c._mongooseOptions.populate;
+  delete c.options.session;
+  c.__legacyChecked = true;
+  return c;
 };
 
 const castedFilter = (q: AnyQuery): Document | null => {
@@ -165,85 +95,206 @@ const castedFilter = (q: AnyQuery): Document | null => {
   }
 };
 
-const appliesTo = (q: AnyQuery): boolean => {
-  const model: Model | undefined = q.model;
-  if (!model || model.db !== mongoose.connection) return false; // only the primary connection's models
-  if (skipModels.has(model.modelName) || model.collection.collectionName === TOMBSTONES) return false;
-  return !!getLegacyDb();
+const rawHas = async (model: Model, filter: Document): Promise<boolean> =>
+  !!(await (model.collection as any).findOne(filter, { projection: { _id: 1 } }));
+
+const idKey = (v: any): string => (v && typeof v === 'object' && typeof v.toHexString === 'function' ? v.toHexString() : JSON.stringify(v));
+
+const getPath = (doc: any, path: string): any => {
+  if (doc && typeof doc.get === 'function' && doc.$__) return doc.get(path);
+  return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), doc);
 };
 
-const prepare = async (q: AnyQuery): Promise<void> => {
-  const model: Model = q.model;
-  const op: string = q.op;
+const cmp = (a: any, b: any): number => {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (a instanceof Date || b instanceof Date) return new Date(a).getTime() - new Date(b).getTime();
+  if (typeof a?.toHexString === 'function') a = a.toHexString();
+  if (typeof b?.toHexString === 'function') b = b.toHexString();
+  return a < b ? -1 : a > b ? 1 : 0;
+};
+
+const sorter = (sort: any) => {
+  const keys = sort && typeof sort === 'object' ? Object.entries(sort).filter(([, d]) => typeof d === 'number') : [];
+  if (!keys.length) return null;
+  return (x: any, y: any) => {
+    for (const [path, dir] of keys) {
+      const r = cmp(getPath(x, path), getPath(y, path));
+      if (r !== 0) return r * (dir as number);
+    }
+    return 0;
+  };
+};
+
+/** Run populate (as declared on the original query) over docs that came back from legacy. */
+const populateLegacy = async (q: AnyQuery, docs: any[]): Promise<void> => {
+  const pop = q._mongooseOptions?.populate;
+  if (!pop || !docs.length) return;
+  const lean = !!q._mongooseOptions?.lean;
+  const opts = Object.values(pop).map((p: any) => ({ ...p, ...(lean ? { options: { ...(p.options || {}), lean: true } } : {}) }));
+  // Primary model: ref lookups go through the wrapped find, so refs resolve from either cluster
+  await (q.model as Model).populate(docs, opts as any);
+};
+
+// ─── per-op handlers ────────────────────────────────────────────────────────
+
+const runFind = async (q: AnyQuery, lm: Model, originalExec: Function) => {
+  const skip = q.options.skip || 0;
+  const limit = q.options.limit;
+  const window = typeof limit === 'number' && limit > 0 ? skip + limit : undefined;
+
+  const pq = q.clone();
+  pq.__legacyChecked = true;
+  pq.skip(0);
+  if (window) pq.limit(window);
+
+  const lq = retarget(q, lm, { stripPopulate: true });
+  lq.skip(0);
+  if (window) lq.limit(window);
+
+  const [primaryDocs, legacyDocs] = await Promise.all([
+    originalExec.call(pq),
+    withTimeout(lq.exec()).catch((err: any) => {
+      console.warn(`⚠️ [Legacy] ${q.model.modelName}.find served from primary only: ${err?.message || err}`);
+      return [];
+    }),
+  ]);
+  if (!legacyDocs.length) return skip ? primaryDocs.slice(skip) : primaryDocs;
+
+  const seen = new Set(primaryDocs.map((d: any) => idKey(d._id)));
+  const extra = legacyDocs.filter((d: any) => !seen.has(idKey(d._id)));
+  await populateLegacy(q, extra);
+
+  const merged = [...extra, ...primaryDocs];
+  const by = sorter(q.options.sort);
+  if (by) merged.sort(by);
+  return merged.slice(skip, window);
+};
+
+const runFindOne = async (q: AnyQuery, lm: Model, originalExec: Function) => {
+  const sorted = !!sorter(q.options.sort);
+  const pq = q.clone();
+  pq.__legacyChecked = true;
+  const primaryDoc = await originalExec.call(pq);
+  if (primaryDoc && !sorted) return primaryDoc;
+
+  const legacyDoc = await withTimeout(retarget(q, lm, { stripPopulate: true }).exec()).catch((err: any) => {
+    console.warn(`⚠️ [Legacy] ${q.model.modelName}.findOne served from primary only: ${err?.message || err}`);
+    return null;
+  });
+  if (!legacyDoc) return primaryDoc;
+  if (primaryDoc && sorter(q.options.sort)!(primaryDoc, legacyDoc) <= 0) return primaryDoc;
+  await populateLegacy(q, [legacyDoc]);
+  return legacyDoc;
+};
+
+const runCount = async (q: AnyQuery, lm: Model, originalExec: Function) => {
+  const [p, l] = await Promise.all([
+    originalExec.call(q),
+    withTimeout(retarget(q, lm).exec()).catch(() => 0),
+  ]);
+  return (p || 0) + (l || 0);
+};
+
+const runDistinct = async (q: AnyQuery, lm: Model, originalExec: Function) => {
+  const [p, l] = await Promise.all([
+    originalExec.call(q),
+    withTimeout(retarget(q, lm).exec()).catch(() => []),
+  ]);
+  const out = new Map<string, any>();
+  for (const v of [...(p || []), ...(l || [])]) if (!out.has(idKey(v))) out.set(idKey(v), v);
+  return [...out.values()];
+};
+
+const runSingleWrite = async (q: AnyQuery, lm: Model, originalExec: Function) => {
   const filter = castedFilter(q);
-  if (!filter) return;
-  const opts = q.getOptions?.() || {};
-
-  switch (op) {
-    case 'find': {
-      const limit = typeof opts.limit === 'number' && opts.limit > 0 ? (opts.skip || 0) + opts.limit : MAX_SCAN;
-      if (COPY_ON_READ) {
-        await promoteMatching(model, filter, { sort: opts.sort, limit, refPaths: populatePaths(q) });
-      }
-      return;
-    }
-    case 'findOne': {
-      // Cheap path first: most reads hit primary
-      const hit = await primaryColl(model).findOne(filter, { projection: { _id: 1 } });
-      if (hit || !COPY_ON_READ) return;
-      await promoteMatching(model, filter, { sort: opts.sort, limit: 1, refPaths: populatePaths(q) });
-      return;
-    }
-    case 'countDocuments':
-    case 'estimatedDocumentCount': {
-      // Make the primary count complete by promoting what's missing (bounded by MAX_SCAN)
-      if (COPY_ON_READ) await promoteMatching(model, op === 'countDocuments' ? filter : {}, {});
-      return;
-    }
-    case 'updateMany':
-      await promoteMatching(model, filter, {});
-      return;
-    case 'deleteMany': {
-      const legacy = legacyReader(model.collection.collectionName);
-      if (!legacy) return;
-      await writeTombstones(model, await withTimeout(legacy.ids(filter, undefined, MAX_SCAN)));
-      return;
-    }
-    default:
-      break;
+  if (filter && !(await rawHas(q.model, filter)) && (await rawHas(lm, filter))) {
+    return retarget(q, lm).exec(); // old record → edit it where it lives
   }
-
-  if (SINGLE_WRITE_OPS.has(op) || SINGLE_DELETE_OPS.has(op)) {
-    const hit = await primaryColl(model).findOne(filter, { projection: { _id: 1 } });
-    if (hit) {
-      if (SINGLE_DELETE_OPS.has(op)) await writeTombstones(model, [hit._id]);
-      return;
-    }
-    const legacy = legacyReader(model.collection.collectionName);
-    const found = legacy ? await withTimeout(legacy.one(filter, opts.sort)) : null;
-    if (!found) return;
-    const dead = await tombstonedSet(model, [found._id]);
-    if (dead.has(idKey(found._id))) return;
-    await copyToPrimary(model, [found]); // promote, so the write below lands on a real primary doc
-    if (SINGLE_DELETE_OPS.has(op)) await writeTombstones(model, [found._id]);
-  }
+  return originalExec.call(q); // primary record, or new data (upsert)
 };
 
-const WRAPPED_OPS = new Set([
-  'find',
-  'findOne',
-  'countDocuments',
-  'estimatedDocumentCount',
-  'updateOne',
-  'updateMany',
-  'replaceOne',
-  'deleteOne',
-  'deleteMany',
-  'findOneAndUpdate',
-  'findOneAndReplace',
-  'findOneAndDelete',
-  'findOneAndRemove',
-]);
+const runMany = async (q: AnyQuery, lm: Model, originalExec: Function) => {
+  const lq = retarget(q, lm);
+  lq.setOptions({ upsert: false });
+  const l: any = await lq.exec();
+  if (q.op === 'updateMany' && l?.matchedCount > 0) q.setOptions({ upsert: false }); // matched in legacy, don't duplicate
+  const p: any = await originalExec.call(q);
+  if (q.op === 'deleteMany') return { ...p, deletedCount: (p?.deletedCount || 0) + (l?.deletedCount || 0) };
+  return {
+    ...p,
+    matchedCount: (p?.matchedCount || 0) + (l?.matchedCount || 0),
+    modifiedCount: (p?.modifiedCount || 0) + (l?.modifiedCount || 0),
+  };
+};
+
+// ─── aggregate ──────────────────────────────────────────────────────────────
+
+const MERGEABLE_ACC = new Set(['$sum', '$min', '$max', '$push', '$addToSet', '$first', '$last']);
+
+const mergeGrouped = (rows: any[], group: Record<string, any>): any[] | null => {
+  const accs: Record<string, string> = {};
+  for (const [field, spec] of Object.entries(group)) {
+    if (field === '_id') continue;
+    const op = spec && typeof spec === 'object' ? Object.keys(spec)[0] : '';
+    if (!MERGEABLE_ACC.has(op)) return null;
+    accs[field] = op;
+  }
+  const out = new Map<string, any>();
+  for (const row of rows) {
+    const k = idKey(row._id);
+    const cur = out.get(k);
+    if (!cur) {
+      out.set(k, { ...row });
+      continue;
+    }
+    for (const [f, op] of Object.entries(accs)) {
+      const a = cur[f];
+      const b = row[f];
+      if (op === '$sum') cur[f] = (a || 0) + (b || 0);
+      else if (op === '$min') cur[f] = cmp(a, b) <= 0 ? a : b;
+      else if (op === '$max') cur[f] = cmp(a, b) >= 0 ? a : b;
+      else if (op === '$push') cur[f] = [...(a || []), ...(b || [])];
+      else if (op === '$addToSet') {
+        const s = new Map([...(a || []), ...(b || [])].map((v: any) => [idKey(v), v]));
+        cur[f] = [...s.values()];
+      }
+      // $first/$last: keep whichever we saw first (primary order is not meaningful across clusters)
+    }
+  }
+  return [...out.values()];
+};
+
+const installAggregate = () => {
+  const proto = (mongoose as any).Aggregate.prototype;
+  const originalExec = proto.exec;
+  proto.exec = async function (this: any, ...args: any[]) {
+    const model: Model | undefined = this._model;
+    const pipeline: any[] = this.pipeline();
+    const writes = pipeline.some(s => s.$out || s.$merge);
+    const lm = !this.__legacyChecked && !writes && isPrimaryModel(model) ? legacyModelFor(model) : null;
+    if (!lm || !model) return originalExec.apply(this, args);
+
+    const legacyAgg: any = lm.aggregate(pipeline);
+    const { session, ...options } = this.options || {};
+    legacyAgg.options = { ...options };
+    legacyAgg.__legacyChecked = true;
+
+    const [p, l] = await Promise.all([
+      originalExec.apply(this, args),
+      withTimeout(legacyAgg.exec()).catch((err: any) => {
+        console.warn(`⚠️ [Legacy] ${model.modelName}.aggregate served from primary only: ${err?.message || err}`);
+        return [];
+      }),
+    ]);
+    if (!l.length) return p;
+    const last = pipeline[pipeline.length - 1];
+    return (last?.$group && mergeGrouped([...p, ...l], last.$group)) || [...p, ...l];
+  };
+};
+
+// ─── install ────────────────────────────────────────────────────────────────
 
 let installed = false;
 
@@ -251,19 +302,28 @@ export const installLegacyFallback = (): void => {
   if (installed) return;
   installed = true;
 
+  const handlers: Record<string, Function> = {
+    find: runFind,
+    findOne: runFindOne,
+    countDocuments: runCount,
+    estimatedDocumentCount: runCount,
+    distinct: runDistinct,
+    updateMany: runMany,
+    deleteMany: runMany,
+  };
+  for (const op of SINGLE_WRITE_OPS) handlers[op] = runSingleWrite;
+
   const originalExec = (mongoose.Query.prototype as any).exec;
   (mongoose.Query.prototype as any).exec = async function (this: AnyQuery, ...args: any[]) {
-    if (WRAPPED_OPS.has(this.op) && !this.__legacyChecked && appliesTo(this)) {
-      this.__legacyChecked = true; // exec can be invoked twice (e.g. query.then after exec) — only prepare once
-      try {
-        await prepare(this);
-      } catch (err: any) {
-        // Legacy trouble must never fail a request that primary can answer on its own
-        console.warn(`⚠️ [LegacyFallback] ${this.model?.modelName}.${this.op} skipped legacy: ${err?.message || err}`);
-      }
+    if (this.__legacyChecked || !WRAPPED_OPS.has(this.op) || !isPrimaryModel(this.model)) {
+      return originalExec.apply(this, args);
     }
-    return originalExec.apply(this, args);
+    this.__legacyChecked = true; // exec can be invoked twice (e.g. query.then after exec)
+    const lm = legacyModelFor(this.model);
+    if (!lm) return originalExec.apply(this, args); // legacy disabled or down → primary only
+    return handlers[this.op](this, lm, originalExec);
   };
 
-  console.info('✅ [DB] Legacy read-through enabled (copy-on-read: %s)', COPY_ON_READ);
+  installAggregate();
+  console.info('✅ [DB] Legacy federation enabled (reads merge both clusters; nothing is copied)');
 };

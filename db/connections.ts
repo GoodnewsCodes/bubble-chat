@@ -5,7 +5,8 @@ import type { Db } from 'mongodb';
 /**
  * Two MongoDB clusters:
  *  - PRIMARY (new)  → `MONGODB_URI`        → mongoose's default connection. All models live here; all writes go here.
- *  - LEGACY  (old)  → `MONGODB_URI_LEGACY` → optional, READ-ONLY. See ./legacyFallback.ts.
+ *  - LEGACY  (old)  → `MONGODB_URI_LEGACY` → optional. Old data stays here: it is read alongside primary and
+ *                      edited in place, but never copied and never receives new documents. See ./legacyFallback.ts.
  *
  * If MONGODB_URI_LEGACY is unset (or equals MONGODB_URI) the app behaves as a normal single-DB app.
  */
@@ -60,7 +61,7 @@ export const connectPrimary = async (): Promise<void> => {
   await primaryPromise;
 };
 
-// ─── LEGACY (read-only) ─────────────────────────────────────────────────────
+// ─── LEGACY (old data, edited in place) ─────────────────────────────────────────────────
 
 let legacyConn: mongoose.Connection | null = null;
 let legacyPromise: Promise<void> | null = null;
@@ -84,7 +85,7 @@ export const connectLegacy = async (): Promise<void> => {
         const conn = mongoose.createConnection(uri, {
           lookup: customDnsLookup,
           dbName: process.env.LEGACY_DB_NAME || undefined,
-          // Legacy is a read-only source: never create collections or build indexes on it
+          // Never create collections or build indexes on legacy — it only holds the old data as-is
           autoIndex: false,
           autoCreate: false,
           maxPoolSize: 5,
@@ -111,7 +112,13 @@ export const connectLegacy = async (): Promise<void> => {
   await legacyPromise;
 };
 
-/** Raw driver handle for the legacy DB, or null when disabled / down. Used only by ./legacyFallback.ts. */
+/** Mongoose connection to the legacy DB, or null when disabled / down. Used by ./legacyFallback.ts. */
+export const getLegacyConnection = (): mongoose.Connection | null => {
+  if (legacyState !== 'connected' || !legacyConn || legacyConn.readyState !== 1) return null;
+  return legacyConn;
+};
+
+/** Raw driver handle for the legacy DB, or null when disabled / down. */
 export const getLegacyDb = (): Db | null => {
   if (legacyState !== 'connected' || !legacyConn || legacyConn.readyState !== 1) return null;
   return legacyConn.db as unknown as Db;
