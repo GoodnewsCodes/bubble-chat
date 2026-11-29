@@ -1,5 +1,7 @@
 import mongoose from 'mongoose';
-import type { Collection, Document } from 'mongodb';
+import type { mongo } from 'mongoose';
+type Collection<T extends mongo.BSON.Document = mongo.BSON.Document> = mongo.Collection<T>;
+type Document = mongo.BSON.Document;
 import { getLegacyDb } from './connections';
 
 /**

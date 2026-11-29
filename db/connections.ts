@@ -1,6 +1,7 @@
 import dns from 'dns';
 import mongoose from 'mongoose';
-import type { Db } from 'mongodb';
+import type { mongo } from 'mongoose';
+type Db = mongo.Db;
 
 /**
  * Two MongoDB clusters:
