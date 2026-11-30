@@ -568,9 +568,21 @@ export const addTranscriptChunk = async (
 ): Promise<any> => {
   try {
     const userId = (req as any).user?._id;
-    const { speaker, speakerId, text, timestamp } = req.body;
+    const rawChunks: Array<{ speaker?: string; speakerId?: string; text?: string; timestamp?: number }> =
+      Array.isArray(req.body?.chunks) ? req.body.chunks : [req.body || {}];
 
-    if (!text?.trim()) {
+    const normalizedChunks = rawChunks
+      .filter((c) => typeof c?.text === 'string' && c.text.trim().length > 0)
+      .map((c) => ({
+        speaker: c.speaker || 'Unknown',
+        // Attribute each chunk to the speaking user. Fall back to the authenticated
+        // caller's id since Web Speech only captures the local user's own mic.
+        speakerId: c.speakerId || String(userId || ''),
+        text: encryptText(c.text!.trim()),
+        timestamp: c.timestamp || Date.now(),
+      }));
+
+    if (normalizedChunks.length === 0) {
       return res.status(400).json({ message: 'text is required' });
     }
 
@@ -590,14 +602,7 @@ export const addTranscriptChunk = async (
       },
       {
         $push: {
-          transcriptChunks: {
-            speaker: speaker || 'Unknown',
-            // Attribute each chunk to the speaking user. Fall back to the authenticated
-            // caller's id since Web Speech only captures the local user's own mic.
-            speakerId: speakerId || String(userId || ''),
-            text: encryptText(text.trim()),
-            timestamp: timestamp || Date.now(),
-          },
+          transcriptChunks: { $each: normalizedChunks },
         },
       },
       { returnDocument: 'after', select: '_id' }

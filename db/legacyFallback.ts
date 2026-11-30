@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
-import type { Document } from 'mongodb';
+import type { mongo } from 'mongoose';
+type Document = mongo.BSON.Document;
 import { getLegacyConnection } from './connections';
 
 /**
