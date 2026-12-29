@@ -6,6 +6,7 @@ import { Meeting } from '../models/meeting';
 import mongoose from 'mongoose';
 import { sendPushNotification } from './push';
 import { logActivity } from '../controllers/activityLogController';
+import { grantRoomAccess, hasRoomAccess, mayEnterRoom } from './roomAccess';
 
 
 let io: Server;
@@ -429,6 +430,17 @@ export const initSocket = (server: HttpServer) => {
     });
 
     // ─── Call Signaling ───────────────────────────────────────────────────────
+    // Ringing someone also lets them into the room, so only people in the call may do it.
+    const mayRingInto = async (roomId: string, targetId: string): Promise<boolean> => {
+      try {
+        if (!(await mayEnterRoom(roomId, String(userId), 'ring'))) return false;
+        if (await hasRoomAccess(roomId, String(userId))) await grantRoomAccess(roomId, targetId);
+      } catch (err) {
+        console.error('[Call] Room access check failed:', err);
+      }
+      return true;
+    };
+
     socket.on('call_offer', async (data: { toUserId: string; roomId: string; callerName?: string; callerAvatar?: string; type?: 'voice' | 'video' }) => {
       const callerName = (socket as any).fullName || (socket as any).username || data.callerName || 'Colleague';
       const targetId = String(data.toUserId || '').trim();
@@ -454,6 +466,8 @@ export const initSocket = (server: HttpServer) => {
         });
         return;
       }
+
+      if (!(await mayRingInto(data.roomId, targetId))) return;
 
       // Caller joins the room immediately so hangup events later reach this socket
       socket.join(data.roomId);
@@ -508,6 +522,8 @@ export const initSocket = (server: HttpServer) => {
         return;
       }
 
+      if (!(await mayRingInto(data.roomId, String(data.toUserId)))) return;
+
       // Inviter is already in the room, but join defensively in case this socket isn't.
       socket.join(data.roomId);
       // The inviter is mid-call in this room — make sure the registry knows.
@@ -561,6 +577,8 @@ export const initSocket = (server: HttpServer) => {
     });
 
     socket.on('call_answer', async (data: { toUserId: string; roomId: string }) => {
+      if (!(await mayEnterRoom(data.roomId, String(userId), 'call_answer'))) return;
+
       // Mark this member as joined so the group-call reminder stops ringing them.
       const groupCall = activeGroupCalls.get(data.roomId);
       if (groupCall) groupCall.joined.add(String(userId));
@@ -597,8 +615,8 @@ export const initSocket = (server: HttpServer) => {
       // actually count: meeting history, transcript access, and action-item
       // attribution all key off Meeting.attendees, not just who answered the ring.
       Meeting.updateOne(
-        { roomId: data.roomId, host: { $ne: userId } },
-        { $addToSet: { attendees: userId } }
+        { roomId: data.roomId, status: 'live', host: { $ne: userId } },
+        { $addToSet: { attendees: userId, joined: userId } }
       ).catch(err => console.error('[Meeting] Failed to add attendee on call_answer:', err));
 
       // Stamp the moment the callee picked up (first answer only) so the post-call
@@ -768,11 +786,19 @@ export const initSocket = (server: HttpServer) => {
     // meeting attendee so transcript access + action-item attribution count them,
     // then tell the requester's client to enter the room (or that they were denied).
     socket.on('room_knock_response', async (data: { roomId: string; requesterId: string; accepted: boolean; type?: 'voice' | 'video' }) => {
+      if (!(await mayEnterRoom(data.roomId, String(userId), 'room_knock_response'))) return;
+
       if (data.accepted) {
-        Meeting.updateOne(
-          { roomId: data.roomId, host: { $ne: data.requesterId } },
-          { $addToSet: { attendees: data.requesterId } }
-        ).catch(err => console.error('[Meeting] Failed to add attendee on knock accept:', err));
+        // Finish before telling the requester, whose client asks for a call token right away.
+        try {
+          if (await hasRoomAccess(data.roomId, String(userId))) await grantRoomAccess(data.roomId, String(data.requesterId));
+          await Meeting.updateOne(
+            { roomId: data.roomId, host: { $ne: data.requesterId } },
+            { $addToSet: { attendees: data.requesterId } }
+          );
+        } catch (err) {
+          console.error('[Meeting] Failed to add attendee on knock accept:', err);
+        }
       }
 
       io.to(String(data.requesterId)).emit('room_knock_response', {

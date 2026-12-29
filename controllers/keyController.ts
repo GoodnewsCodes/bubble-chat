@@ -49,23 +49,33 @@ export const registerDevice = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    // Housekeeping: Cap each user at 5 active devices
-    const activeCount = await Device.countDocuments({
+    // Housekeeping: Cap each user at 5 active devices. Browsers come and go (cleared data, a new
+    // laptop), and one that can't register can never read a message, so the browser unused for
+    // longest makes room. It registers again by itself if it is ever opened.
+    const others = await Device.find({
       userId,
       $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
       deviceId: { $ne: deviceId },
-    });
-    if (activeCount >= 5) {
-      res.status(400).json({ message: 'Maximum 5 active devices per user reached. Please revoke an unused device.' });
-      return;
+    }).select('platform').sort({ lastSeenAt: 1 }).lean();
+    if (others.length >= 5) {
+      const unused = others.find((d) => d.platform === 'web');
+      if (!unused) {
+        res.status(400).json({ message: 'Maximum 5 active devices per user reached. Please revoke an unused device.' });
+        return;
+      }
+      await Device.updateOne({ _id: unused._id }, { revokedAt: new Date() });
     }
 
     // Verify prekey signature for Signal protocol
     if (protocol === 'signal' && signedPreKey?.signature) {
       try {
-        const idPub = Buffer.from(identityKey, 'base64');
+        // The web puts its Ed25519 signing key in front of the signature, because identityKey is
+        // the X25519 form of that key. Recipients check that the two match.
         const spkPub = Buffer.from(signedPreKey.publicKey, 'base64');
-        const spkSig = Buffer.from(signedPreKey.signature, 'base64');
+        const signature = Buffer.from(signedPreKey.signature, 'base64');
+        const combined = signature.length === 96;
+        const idPub = combined ? signature.subarray(0, 32) : Buffer.from(identityKey, 'base64');
+        const spkSig = combined ? signature.subarray(32) : signature;
         if (idPub.length === 32 && spkSig.length === 64) {
           const nacl = await import('tweetnacl');
           const ok = nacl.default.sign.detached.verify(new Uint8Array(spkPub), new Uint8Array(spkSig), new Uint8Array(idPub));

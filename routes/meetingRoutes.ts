@@ -5,6 +5,7 @@ import {
   getActiveMeetings,
   getMeetingById,
   addTranscriptChunk,
+  addSpeech,
   endMeeting,
   getMeetingActionItems,
   logSharedFile,
@@ -33,6 +34,7 @@ router.get('/:id', getMeetingById);
 
 // ── Transcript (background real-time accumulation) ───────────────────────────
 router.post('/:id/transcript', addTranscriptChunk);
+router.post('/:id/speech', handleUpload.single('audio'), addSpeech);
 router.post('/:id/transcribe-upload', handleUpload.single('audio'), transcribeUpload);
 router.get('/:id/transcript.md', downloadTranscriptMarkdown);
 router.post('/:id/email-transcript', emailTranscriptOnDemand);

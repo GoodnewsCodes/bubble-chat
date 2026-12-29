@@ -253,9 +253,10 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       }
       mediaType = message_type;
 
+      // An encrypted voice file is noise to the transcriber.
       // Preserve a copy of the audio for transcription before the temp file is
       // unlinked (transcription is slow, so it can't block the send response).
-      if (message_type === 'voice' || req.file.mimetype.startsWith('audio/')) {
+      if (is_encrypted !== true && (message_type === 'voice' || req.file.mimetype.startsWith('audio/'))) {
         try {
           const ext = path.extname(origName) || '.webm';
           voiceTranscriptionPath = path.join(os.tmpdir(), `voice-stt-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
@@ -743,7 +744,7 @@ export const uploadMedia = async (req: AuthRequest, res: Response): Promise<void
 const EDIT_WINDOW_MS = 4 * 60 * 1000;
 
 export const editMessage = async (req: AuthRequest, res: Response): Promise<void> => {
-  const { content, envelopes, ciphertext, is_encrypted } = req.body;
+  const { content, envelopes, ciphertext, is_encrypted, crypto_version } = req.body;
   const { messageId } = req.params;
 
   try {
@@ -770,6 +771,7 @@ export const editMessage = async (req: AuthRequest, res: Response): Promise<void
     }
     if (Array.isArray(envelopes) && envelopes.length > 0) {
       updateFields.envelopes = envelopes;
+      if (crypto_version) updateFields.crypto_version = crypto_version;
     }
     if (ciphertext) {
       updateFields.ciphertext = ciphertext;
@@ -976,7 +978,7 @@ export const getChatMedia = async (req: AuthRequest, res: Response): Promise<voi
       deletedFor: { $ne: req.user._id },
       is_announcement: { $ne: true },
     })
-      .select('_id message_type mediaUrl mediaType fileSize media_metadata content sender createdAt')
+      .select('_id message_type mediaUrl mediaType fileSize media_metadata content sender createdAt client_id is_encrypted ciphertext envelopes')
       .populate('sender', 'full_name username')
       .sort({ createdAt: -1 }) // newest-first; frontend can reverse if needed
       .limit(500)               // hard cap — a chat with 500 files is extremely rare
@@ -999,9 +1001,14 @@ export const getChatMedia = async (req: AuthRequest, res: Response): Promise<voi
       mimeType: m.media_metadata?.mime_type || null,
       duration: m.media_metadata?.duration || null,
       sender: m.sender
-        ? { full_name: (m.sender as any).full_name || (m.sender as any).username || null }
+        ? { _id: String((m.sender as any)._id), full_name: (m.sender as any).full_name || (m.sender as any).username || null }
         : null,
       createdAt: m.createdAt,
+      clientId: m.client_id || null,
+      is_encrypted: m.is_encrypted,
+      ciphertext: m.ciphertext || null,
+      // Only the caller's own envelopes: they hold the file's name and key.
+      envelopes: (m.envelopes || []).filter((e: any) => String(e.recipientUserId) === String(req.user._id)),
     }));
 
     res.status(200).json(result);

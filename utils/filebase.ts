@@ -227,7 +227,7 @@ export const getS3ClientForBucket = (bucketName?: string): S3Client => {
   let client = s3ClientPool.get(poolKey);
   if (!client) {
     client = new S3Client({
-      endpoint: 'https://s3.filebase.com',
+      endpoint: process.env.S3_ENDPOINT || 'https://s3.filebase.com',
       region: 'us-east-1',
       credentials: {
         accessKeyId: creds.accessKeyId,

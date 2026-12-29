@@ -7,17 +7,24 @@ import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 // Set the path to the statically bundled ffmpeg binary
 ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 
-// Speech-to-text provider. Groq serves Whisper (whisper-large-v3) on an
-// OpenAI-compatible API with a free tier, so we prefer it when GROQ_API_KEY is
-// set and transparently fall back to OpenAI's hosted Whisper otherwise. Both use
-// the same OpenAI SDK — only the baseURL, key, and model id differ.
+// Speech-to-text provider. They all speak OpenAI's transcription API, so switching
+// is only a matter of settings: our own Whisper server (STT_URL) first, then Groq,
+// then OpenAI.
 const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 
-const STT_MODEL = process.env.GROQ_API_KEY
-  ? (process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3')
-  : 'whisper-1';
+const STT_MODEL = process.env.STT_URL
+  ? (process.env.STT_MODEL || 'whisper-large-v3')
+  : process.env.GROQ_API_KEY
+    ? (process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3')
+    : 'whisper-1';
+
+export const isSttConfigured = (): boolean =>
+  !!(process.env.STT_URL || process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY);
 
 const getSttClient = () => {
+  if (process.env.STT_URL) {
+    return new OpenAI({ apiKey: process.env.STT_API_KEY || 'none', baseURL: process.env.STT_URL });
+  }
   const groqKey = process.env.GROQ_API_KEY;
   if (groqKey) {
     return new OpenAI({ apiKey: groqKey, baseURL: GROQ_BASE_URL });
@@ -159,6 +166,40 @@ export const transcribeAudio = async (filePath: string): Promise<string> => {
   } finally {
     cleanupFiles(tempFiles);
   }
+};
+
+/**
+ * Join Whisper's segments, dropping the text it makes up for silence and noise.
+ * The first two limits are the ones Whisper itself uses to reject a segment.
+ */
+export const cleanSegments = (segments: any[]): string =>
+  (segments || [])
+    .filter((s) => !((s.no_speech_prob ?? 0) > 0.6 && (s.avg_logprob ?? 0) < -1))
+    .filter((s) => (s.compression_ratio ?? 0) <= 2.4)
+    // Whisper puts the space inside the text, and may cut a segment just before a comma.
+    .map((s) => String(s.text || ''))
+    .join('')
+    .replace(/\s+([,.!?;:])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Transcribe a few seconds of one person speaking on a call. */
+export const transcribeSpeech = async (
+  filePath: string,
+  { language, names = [], previousText = '' }: { language?: string; names?: string[]; previousText?: string } = {}
+): Promise<string> => {
+  // Whisper copies the spelling and style of its prompt, which is how it learns names.
+  // It reads at most 224 tokens and keeps the end, so what was just said goes last.
+  const prompt = [names.length ? `${names.join(', ').slice(0, 300)}.` : '', previousText.slice(-300)].filter(Boolean).join(' ');
+  const response = (await getSttClient().audio.transcriptions.create({
+    file: fs.createReadStream(filePath),
+    model: STT_MODEL,
+    response_format: 'verbose_json',
+    temperature: 0,
+    ...(language ? { language } : {}),
+    ...(prompt ? { prompt } : {}),
+  })) as any;
+  return response?.segments ? cleanSegments(response.segments) : String(response?.text || '').trim();
 };
 
 /**

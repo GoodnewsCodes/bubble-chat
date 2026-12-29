@@ -1,3 +1,5 @@
+import { decryptText } from '../utils/encryption';
+import { grantRoomAccess, isValidInvite, mayEnterRoom } from '../utils/roomAccess';
 import { Request, Response } from 'express';
 import CallLog from '../models/callLog';
 
@@ -157,12 +159,12 @@ export const getRoomTranscript = async (req: Request, res: Response) => {
       // Full transcript with speaker attribution
       transcript: (meeting.transcriptChunks || []).map((chunk: any) => ({
         speaker: chunk.speaker || 'Unknown',
-        text: chunk.text,
+        text: decryptText(chunk.text),
         timestamp: chunk.timestamp,
       })),
 
       // AI-generated summary
-      summary: meeting.summary || null,
+      summary: decryptText(meeting.summary) || null,
 
       // Action items / tasks assigned
       actionItems: (meeting.actionItems || []).map((item: any) => ({
@@ -267,20 +269,15 @@ export const getLiveKitToken = async (req: Request, res: Response) => {
     const roomId = req.query.roomId as string || `meet-${Math.random().toString(36).substring(7)}`;
     const userAvatar = (req as any).user?.avatar || '';
 
-    // When the request carries a signed invite token, verify it matches this room.
-    // Absent a token, behavior is unchanged (any authenticated user may join).
+    // A signed invite link lets its holder in. Everyone else must belong to the call.
     const joinToken = req.query.joinToken as string | undefined;
     if (joinToken) {
-      const secret = process.env.JWT_KEY;
-      try {
-        const jwt = (await import('jsonwebtoken')).default;
-        const payload = jwt.verify(joinToken, secret as string) as any;
-        if (payload?.scope !== 'room-join' || payload?.roomId !== roomId) {
-          return res.status(403).json({ message: 'Invalid or mismatched invite token' });
-        }
-      } catch {
+      if (!isValidInvite(joinToken, roomId)) {
         return res.status(403).json({ message: 'Invalid or expired invite token' });
       }
+      await grantRoomAccess(roomId, userId);
+    } else if (!(await mayEnterRoom(roomId, userId, 'livekit-token'))) {
+      return res.status(403).json({ message: 'You are not part of this call. Ask someone in it to let you in.' });
     }
 
     const { generateLiveKitToken } = await import('../utils/livekitService');

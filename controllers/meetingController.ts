@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import fs from 'fs';
 import mongoose from 'mongoose';
 import { Meeting, IMeeting } from '../models/meeting';
 import { Task } from '../models/task';
@@ -10,6 +11,8 @@ import { Organization } from '../models/organizations';
 import { Conversation } from '../models/conversations';
 import { Message } from '../models/messages';
 import { encryptText, decryptText, encryptChunks, decryptChunks } from '../utils/encryption';
+import { recapPeople, recapRecipients, whoJoined } from '../utils/recapPeople';
+import { grantRoomAccess, isValidInvite, mayEnterRoom } from '../utils/roomAccess';
 
 // ─── DeepSeek client (same engine as aidaController) ─────────────────────────
 const deepseekClient = new OpenAI({
@@ -31,6 +34,8 @@ export const extractMeetingIntelligence = async (
 ): Promise<{
   summary: string;
   actionItems: { text: string; assignedToName?: string }[];
+  /** True when the AI wrote the summary, not a stand-in. */
+  summarised?: boolean;
 }> => {
   // The transcript itself is produced independently (live captions / Whisper). Only
   // the AI *summary + action items* depend on Aida (DeepSeek). When that's unavailable
@@ -118,7 +123,7 @@ Return ONLY this JSON (no other text):
     // Short meetings: one pass over the WHOLE transcript.
     if (transcript.length <= SINGLE_PASS_LIMIT) {
       const result = await runExtraction(transcript, 'full');
-      if (result && result.summary) return result;
+      if (result && result.summary) return { ...result, summarised: true };
     } else {
       // Long meetings: map (per chunk) → reduce (merge pass).
       const chunks: string[] = [];
@@ -147,11 +152,11 @@ Return ONLY this JSON (no other text):
               mergeResult.actionItems.push(item);
             }
           }
-          return mergeResult;
+          return { ...mergeResult, summarised: true };
         }
         // Merge pass failed — still better to return concatenated chunk results
         // than the first 300 chars.
-        return { summary: combinedSummaries, actionItems: mergedActionItems };
+        return { summary: combinedSummaries, actionItems: mergedActionItems, summarised: true };
       }
     }
   } catch (err) {
@@ -195,7 +200,7 @@ export const createMeeting = async (
     const userId = (req as any).user?._id;
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
 
-    const { roomId, title, type, attendees, attendeeNames, chatId, agenda, startEgress } = req.body;
+    const { roomId, title, type, attendees, attendeeNames, chatId, agenda, startEgress, joinToken } = req.body;
     const wantsEgress = startEgress !== false;
 
     // Every participant's client calls this when joining a call (caller AND callee),
@@ -204,22 +209,27 @@ export const createMeeting = async (
     // existing live record instead — and let the partial-unique index on roomId
     // serialize the create so a race resolves to a single meeting.
     if (roomId) {
+      // Joining adds the caller to the attendee list, which gives them the transcript too.
+      if (isValidInvite(joinToken, roomId)) {
+        await grantRoomAccess(roomId, String(userId));
+      } else if (!(await mayEnterRoom(roomId, String(userId), 'createMeeting'))) {
+        return res.status(403).json({ message: 'You are not part of this call.' });
+      }
+
       const joinExisting = async () => {
         const existing = await Meeting.findOne({ roomId, status: 'live' });
         if (!existing) return null;
-        const alreadyIn =
-          String(existing.host) === String(userId) ||
-          existing.attendees.some((a: any) => String(a) === String(userId));
-        if (!alreadyIn) {
-          existing.attendees.push(userId);
-          if (attendeeNames?.length) {
-            existing.attendeeNames = Array.from(
-              new Set([...(existing.attendeeNames || []), ...attendeeNames])
-            );
-          }
-          await existing.save();
-        }
-        return existing;
+        return Meeting.findByIdAndUpdate(
+          existing._id,
+          {
+            $addToSet: {
+              joined: userId,
+              ...(String(existing.host) === String(userId) ? {} : { attendees: userId }),
+              ...(attendeeNames?.length ? { attendeeNames: { $each: attendeeNames } } : {}),
+            },
+          },
+          { returnDocument: 'after' }
+        );
       };
       const joined = await joinExisting();
       if (joined) {
@@ -237,6 +247,7 @@ export const createMeeting = async (
         type: type || 'video',
         agenda: agenda || '',
         attendees: attendees || [],
+        joined: [userId],
         attendeeNames: attendeeNames || [],
         chatId: chatId || undefined,
         startedAt: new Date(),
@@ -246,12 +257,12 @@ export const createMeeting = async (
       // Lost the create race (partial-unique index on live roomId): the other
       // participant's client created it first — join theirs instead of erroring.
       if (createErr?.code === 11000 && roomId) {
-        const winner = await Meeting.findOne({ roomId, status: 'live' });
+        const winner = await Meeting.findOneAndUpdate(
+          { roomId, status: 'live' },
+          { $addToSet: { joined: userId, attendees: userId } },
+          { returnDocument: 'after' }
+        );
         if (winner) {
-          if (!winner.attendees.some((a: any) => String(a) === String(userId)) && String(winner.host) !== String(userId)) {
-            winner.attendees.push(userId);
-            await winner.save();
-          }
           if (wantsEgress) await startEgressIfNeeded(winner);
           return res.status(200).json({ message: 'Joined existing meeting', meeting: winner });
         }
@@ -623,6 +634,53 @@ export const addTranscriptChunk = async (
   }
 };
 
+// ─── POST /api/v1/meetings/:id/speech ── A few seconds of the caller speaking ──
+// Each participant uploads their own microphone, so the speaker is always known. The
+// audio is transcribed within this request and deleted; only the text is kept.
+export const addSpeech = async (req: Request, res: Response): Promise<any> => {
+  const file = req.file;
+  try {
+    const user = (req as any).user;
+    if (!file) return res.status(400).json({ message: 'audio is required' });
+    const { isSttConfigured, transcribeSpeech } = await import('../utils/whisperService');
+    if (!isSttConfigured()) return res.status(503).json({ message: 'Transcription is not set up on this server' });
+
+    const mine = {
+      _id: req.params.id,
+      $and: [
+        { $or: [{ host: user._id }, { attendees: user._id }] },
+        { $or: [{ status: 'live' }, { status: 'ended', endedAt: { $gte: new Date(Date.now() - 60_000) } }] },
+      ],
+    };
+    const meeting = await Meeting.findOne(mine).select('host attendees transcriptChunks').lean();
+    if (!meeting) return res.status(404).json({ message: 'Live meeting not found or access denied' });
+
+    const people = await User.find({ _id: { $in: [meeting.host, ...(meeting.attendees || [])] } }).select('full_name username').lean();
+    const mySpeech = (meeting.transcriptChunks || []).filter((c) => c.speakerId === String(user._id));
+    const language = /^[a-z]{2}$/.test(String(req.body.language || '')) ? String(req.body.language) : undefined;
+
+    const text = await transcribeSpeech(file.path, {
+      language,
+      names: ['BubbleSpace', ...people.map((p: any) => p.full_name || p.username).filter(Boolean)],
+      previousText: mySpeech.length ? decryptText(mySpeech[mySpeech.length - 1].text) : '',
+    });
+    const speaker = user.full_name || user.username || 'Participant';
+    const timestamp = Number(req.body.startedAt) || Date.now();
+    if (text) {
+      await Meeting.updateOne(mine, {
+        $push: { transcriptChunks: { speaker, speakerId: String(user._id), text: encryptText(text), timestamp } },
+      });
+    }
+    res.status(200).json({ text, speaker, timestamp });
+  } catch (err: any) {
+    console.error('[Speech] Transcription failed:', err?.message || err);
+    // Pass "slow down" through so the client waits and retries.
+    res.status(err?.status === 429 ? 429 : 502).json({ message: 'Could not transcribe this audio' });
+  } finally {
+    if (file?.path) await fs.promises.unlink(file.path).catch(() => {});
+  }
+};
+
 // ─── POST /api/v1/meetings/:id/files ── Log a file shared in the meeting ──────
 // Called after a workspace file is uploaded so we record it against the meeting.
 
@@ -805,7 +863,7 @@ export const endScreenShare = async (
 export const emailTranscriptOnDemand = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = (req as any).user?._id;
-    const meeting = await Meeting.findById(req.params.id);
+    const meeting = await Meeting.findOne({ _id: req.params.id, $or: [{ host: userId }, { attendees: userId }] });
     if (!meeting) {
       res.status(404).json({ success: false, message: 'Meeting not found' });
       return;
@@ -883,6 +941,12 @@ export const endMeeting = async (
     // transcript" alert and the "minutes ready" chat message from stacking up, and
     // the "failed to end meeting" error from a double-end.
     if (meeting.status !== 'live') {
+      // The socket usually ends the meeting a moment before this request arrives. The
+      // person's own save/email choice still counts if the AI hasn't started.
+      await Meeting.updateOne(
+        { _id: meeting._id, aiStatus: 'pending' },
+        { $set: { aiOptions: await applyTranscriptPolicy(meeting.chatId, { userId: String(userId), saveToStorage, sendEmail }) } }
+      );
       return res.status(200).json({ message: 'Meeting already ended', meeting, alreadyEnded: true });
     }
 
@@ -916,6 +980,8 @@ export const endMeeting = async (
     meeting.duration = duration;
     meeting.status = 'ended';
     meeting.transcriptRaw = encryptText(rawTranscript);
+    meeting.aiStatus = 'pending';
+    meeting.aiOptions = await applyTranscriptPolicy(meeting.chatId, { userId: String(userId), saveToStorage, sendEmail });
     await meeting.save();
 
     // Broadcast meeting_ended via socket immediately to terminate the view for all participants
@@ -958,27 +1024,7 @@ export const endMeeting = async (
       meeting,
     });
 
-    // A group's admin-set transcript policy overrides the caller's ad-hoc choice for that
-    // group's meetings: 'off' = keep nothing, 'save' = store only, 'email' = email members.
-    let effectiveSave = saveToStorage;
-    let effectiveEmail = sendEmail;
-    try {
-      if (meeting.chatId) {
-        const convo = await Conversation.findById(meeting.chatId).select('isGroupChat transcriptPolicy');
-        if (convo && convo.isGroupChat && convo.transcriptPolicy) {
-          if (convo.transcriptPolicy === 'off') { effectiveSave = false; effectiveEmail = false; }
-          else if (convo.transcriptPolicy === 'save') { effectiveSave = true; effectiveEmail = false; }
-          else if (convo.transcriptPolicy === 'email') { effectiveSave = true; effectiveEmail = true; }
-        }
-      }
-    } catch (policyErr) {
-      console.error('[endMeeting] Failed to apply group transcript policy:', policyErr);
-    }
-
-    // ── Background AI extraction (non-blocking) ───────────────────────────
-    setImmediate(async () => {
-      await runBackgroundMeetingAI(meeting, rawTranscript, String(userId), effectiveSave, effectiveEmail);
-    });
+    scheduleMeetingAI(String(meeting._id));
   } catch (err: any) {
     res
       .status(500)
@@ -1009,6 +1055,11 @@ export const autoEndMeetingByRoomId = async (roomId: string): Promise<void> => {
     meeting.duration = duration;
     meeting.status = 'ended';
     meeting.transcriptRaw = encryptText(rawTranscript);
+    meeting.aiStatus = 'pending';
+    // No explicit user chose save/email preferences here — default to saving the
+    // transcript to storage (so the history isn't silently lost) without emailing
+    // anyone, since an unattended auto-end is not the same as a deliberate end.
+    meeting.aiOptions = { userId: String(meeting.host), saveToStorage: true, sendEmail: false };
     await meeting.save();
 
     try {
@@ -1033,15 +1084,87 @@ export const autoEndMeetingByRoomId = async (roomId: string): Promise<void> => {
 
     // console.log(`[Meeting] Auto-ended empty-room meeting ${meeting._id} (room ${roomId})`);
 
-    setImmediate(async () => {
-      // No explicit user chose save/email preferences here — default to saving the
-      // transcript to storage (so the history isn't silently lost) without emailing
-      // anyone, since an unattended auto-end is not the same as a deliberate end.
-      await runBackgroundMeetingAI(meeting, rawTranscript, String(meeting.host), true, false);
-    });
+    scheduleMeetingAI(String(meeting._id));
   } catch (err) {
     console.error('[Meeting] autoEndMeetingByRoomId failed:', err);
   }
+};
+
+/** A group's admin-set transcript policy overrides the caller's own save/email choice. */
+const applyTranscriptPolicy = async (
+  chatId: any,
+  options: { userId: string; saveToStorage: boolean; sendEmail: boolean }
+) => {
+  if (!chatId) return options;
+  try {
+    const convo = await Conversation.findById(chatId).select('isGroupChat transcriptPolicy').lean();
+    const policy = (convo as any)?.isGroupChat ? (convo as any).transcriptPolicy : null;
+    if (policy === 'off') return { ...options, saveToStorage: false, sendEmail: false };
+    if (policy === 'save') return { ...options, saveToStorage: true, sendEmail: false };
+    if (policy === 'email') return { ...options, saveToStorage: true, sendEmail: true };
+  } catch (err) {
+    console.error('[endMeeting] Failed to apply group transcript policy:', err);
+  }
+  return options;
+};
+
+// ─── Post-call AI queue ───────────────────────────────────────────────────────
+// Everyone's last few seconds of speech are still uploading when a call ends.
+const LAST_WORDS_MS = 15_000;
+// A claim older than this belongs to a server that died part-way through.
+const STALE_CLAIM_MS = 10 * 60_000;
+
+/** Run the AI shortly after a call ends. On Vercel, the always-on backend's scheduler does it. */
+const scheduleMeetingAI = (meetingId: string) => {
+  if (process.env.VERCEL) return;
+  setTimeout(() => { processMeetingAI(meetingId).catch(err => console.error('[Meeting AI] failed:', err)); }, LAST_WORDS_MS);
+};
+
+/** Speech in the order it was said, or the caption text sent by older clients. */
+const compileTranscript = (meeting: any): string => {
+  const spoken = [...(meeting.transcriptChunks || [])]
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
+    .map((c) => `${c.speaker ? c.speaker + ': ' : ''}${decryptText(c.text)}`)
+    .join('\n');
+  return spoken || decryptText(meeting.transcriptRaw) || '';
+};
+
+/** Claim one ended meeting and process it. Safe to call from several servers at once. */
+export const processMeetingAI = async (meetingId: string): Promise<boolean> => {
+  const now = new Date();
+  const meeting = await Meeting.findOneAndUpdate(
+    {
+      _id: meetingId,
+      $or: [
+        { aiStatus: 'pending' },
+        { aiStatus: 'processing', aiClaimedAt: { $lt: new Date(now.getTime() - STALE_CLAIM_MS) } },
+      ],
+    },
+    { $set: { aiStatus: 'processing', aiClaimedAt: now } },
+    { returnDocument: 'after' }
+  );
+  if (!meeting) return false;
+
+  const transcript = compileTranscript(meeting);
+  await Meeting.updateOne({ _id: meeting._id }, { $set: { transcriptRaw: encryptText(transcript) } });
+  const { userId, saveToStorage = true, sendEmail = false } = meeting.aiOptions || {};
+  await runBackgroundMeetingAI(meeting, transcript, userId || String(meeting.host), saveToStorage, sendEmail);
+  await Meeting.updateOne({ _id: meeting._id }, { $set: { aiStatus: 'done' } });
+  return true;
+};
+
+/** Pick up calls that ended on Vercel, or while this server was asleep. */
+export const processPendingMeetings = async (): Promise<number> => {
+  const now = Date.now();
+  const waiting = await Meeting.find({
+    $or: [
+      { aiStatus: 'pending', endedAt: { $lt: new Date(now - LAST_WORDS_MS) } },
+      { aiStatus: 'processing', aiClaimedAt: { $lt: new Date(now - STALE_CLAIM_MS) } },
+    ],
+  }).select('_id').sort({ endedAt: 1 }).limit(5).lean();
+  let done = 0;
+  for (const m of waiting) if (await processMeetingAI(String(m._id))) done++;
+  return done;
 };
 
 // Helper to execute all post-meeting background AI extraction tasks (summaries, actions, docs, notifications)
@@ -1075,9 +1198,7 @@ export const runBackgroundMeetingAI = async (
     const wasAnswered = !!meeting.answeredAt;
     const wasDeclined = !!meeting.declinedAt;
     const isOneToOneCall = meeting.type === 'voice' || meeting.type === 'video';
-    const nobodyElseJoined =
-      (meeting.attendees?.length || 0) === 0 ||
-      (meeting.attendees.length === 1 && String(meeting.attendees[0]) === String(meeting.host));
+    const nobodyElseJoined = whoJoined(meeting).every(id => id === String(meeting.host));
     const noTranscript = (rawTranscript || '').trim().length < 40;
     const unansweredCall = isOneToOneCall && !wasAnswered && nobodyElseJoined && noTranscript;
 
@@ -1146,6 +1267,9 @@ export const runBackgroundMeetingAI = async (
       rawTranscript,
       meeting.attendeeNames || []
     );
+
+    const hasTranscript = (rawTranscript || '').trim().length >= 40;
+    const { isPrivate, present, missed } = await recapPeople(meeting);
 
     // Resolve action items → map names to user IDs
     const resolvedActionItems = await Promise.all(
@@ -1249,7 +1373,9 @@ export const runBackgroundMeetingAI = async (
       org = await resolveUserOrg(hostUser);
     }
 
-    if (org && saveToStorage) {
+    // Everyone in the organisation can open this document, so private calls never get one.
+    // Their transcript and summary stay with the call, where only its people can open them.
+    if (org && saveToStorage && !isPrivate && hasTranscript) {
       try {
         const { OrgDocument } = await import('../models/orgDocument');
         const minutesTitle = `Meeting Minutes: ${meeting.title}`;
@@ -1273,59 +1399,26 @@ export const runBackgroundMeetingAI = async (
       }
     }
 
-    // Email participants with the full AI summary + transcript
-    if (sendEmail) {
-      const { sendMeetingTranscriptEmail } = await import('../utils/mailer');
-      for (const participantId of allParticipants) {
+    // People who were in the call get the transcript and the summary. People who were
+    // invited but didn't make it get the summary only. Nobody else is emailed.
+    if (sendEmail && hasTranscript) {
+      const { sendMeetingTranscriptEmail, sendMeetingRecapEmail } = await import('../utils/mailer');
+      const items = resolvedActionItems.map(ai => ({ text: ai.text, assignedToName: ai.assignedToName }));
+      for (const person of await recapRecipients(present)) {
         try {
-          const user = await User.findById(participantId);
-          if (user && user.email && (user as any).privacy_settings?.email_notifications !== false) {
-            await sendMeetingTranscriptEmail(
-              user.email,
-              user.full_name || user.username || 'Attendee',
-              meeting.title,
-              rawTranscript,
-              intelligence.summary,
-              resolvedActionItems.map(ai => ({ text: ai.text, assignedToName: ai.assignedToName }))
-            );
-            // console.log(`[Meeting Email] Transcript email sent to: ${user.email}`);
-          }
+          await sendMeetingTranscriptEmail(person.email!, person.full_name || person.username || 'there', meeting.title, rawTranscript, intelligence.summary, items);
         } catch (emailErr) {
           console.error('[Meeting Email] Failed sending transcript email:', emailErr);
         }
       }
-
-      // Absentee catch-up: org members who were NOT in the meeting get a SHORT
-      // recap (summary only) so the whole team stays caught up. Best-effort.
-      if (org && intelligence.summary) {
-        try {
-          const { sendMeetingRecapEmail } = await import('../utils/mailer');
-          const participantIds = new Set(allParticipants.map((p: any) => String(p)));
-          const absentees = await User.find({
-            organizationId: org._id,
-            _id: { $nin: Array.from(participantIds) },
-            email: { $exists: true, $ne: '' },
-            is_bot: { $ne: true },
-            'privacy_settings.email_notifications': { $ne: false },
-          }).select('email full_name username').limit(200);
-
-          for (const member of absentees) {
-            try {
-              if (member.email) {
-                await sendMeetingRecapEmail(
-                  member.email,
-                  member.full_name || member.username || 'there',
-                  meeting.title,
-                  intelligence.summary
-                );
-              }
-            } catch (recapErr) {
-              console.error('[Meeting Email] Failed sending absentee recap:', recapErr);
-            }
+      // Without an AI summary the fallback text is a piece of the transcript, which isn't theirs to see.
+      if (intelligence.summarised) {
+        for (const person of await recapRecipients(missed)) {
+          try {
+            await sendMeetingRecapEmail(person.email!, person.full_name || person.username || 'there', meeting.title, intelligence.summary, items);
+          } catch (recapErr) {
+            console.error('[Meeting Email] Failed sending recap to someone who missed the meeting:', recapErr);
           }
-          // console.log(`[Meeting Email] Absentee recap sent to ${absentees.length} org member(s).`);
-        } catch (absErr) {
-          console.error('[Meeting Email] Absentee recap pass failed:', absErr);
         }
       }
     }
@@ -1333,7 +1426,8 @@ export const runBackgroundMeetingAI = async (
     // Push transcript + summary through the unified brain event bus.
     // The listener handles chunking, embedding, Pinecone upsert, OrgDocument save,
     // and expertise-radar updates — keeping a single ingestion code path.
-    if (org && rawTranscript) {
+    // Private calls are left out, as are transcripts the host chose not to keep.
+    if (org && hasTranscript && saveToStorage && !isPrivate) {
       try {
         const { brainEventBus } = await import('../utils/brainEventListener');
         brainEventBus.emit('meeting_ended', {
@@ -1356,7 +1450,7 @@ export const runBackgroundMeetingAI = async (
     // items" clutter; an empty call still logs a clean entry (like WhatsApp) but
     // carries no minutes link. Idempotent: at most one call entry per meeting even
     // if the end flow races across end-paths.
-    const hasContent = (rawTranscript || '').trim().length >= 40 || resolvedActionItems.length > 0;
+    const hasContent = hasTranscript || resolvedActionItems.length > 0;
     if (meeting.chatId) {
       try {
         const already = await Message.findOne({
@@ -1558,8 +1652,8 @@ export const transcribeUpload = async (
       .join('\n');
 
     // Overwrite meeting transcript fields
-    meeting.transcriptChunks = annotatedChunks;
-    meeting.transcriptRaw = rawTranscript;
+    meeting.transcriptChunks = encryptChunks(annotatedChunks);
+    meeting.transcriptRaw = encryptText(rawTranscript);
     meeting.status = 'ended';
     meeting.endedAt = new Date();
     if (!meeting.duration && chunks.length > 0) {
@@ -1604,7 +1698,7 @@ export const getMeetingActionItems = async (
 
     res.status(200).json({
       title: meeting.title,
-      summary: meeting.summary,
+      summary: decryptText(meeting.summary),
       actionItems: meeting.actionItems,
     });
   } catch (err: any) {

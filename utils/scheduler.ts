@@ -1,6 +1,7 @@
 import cron from 'node-cron';
 import crypto from 'crypto';
 import { SecurityCode } from '../models/security';
+import { decryptText, encryptText, isEncrypted } from './encryption';
 
 /**
  * Bubble Chat Weekly Security Rotation Service
@@ -67,6 +68,8 @@ export const processTranscriptQueue = async () => {
         { transcriptChunks: { $exists: true, $not: { $size: 0 } } },
       ],
       summary: { $in: [null, ''] as any },
+      // Calls in the post-call queue are handled by processPendingMeetings.
+      aiStatus: { $nin: ['pending', 'processing'] },
     }).limit(5);
 
     if (unprocessed.length === 0) return;
@@ -76,11 +79,18 @@ export const processTranscriptQueue = async () => {
     for (const meeting of unprocessed) {
       try {
         // Build full transcript text
-        let fullText = meeting.transcriptRaw || '';
+        let fullText = decryptText(meeting.transcriptRaw) || '';
         if (!fullText && meeting.transcriptChunks?.length) {
           fullText = meeting.transcriptChunks
-            .map(c => c.speaker ? `[${c.speaker}]: ${c.text}` : c.text)
+            .map(c => c.speaker ? `[${c.speaker}]: ${decryptText(c.text)}` : decryptText(c.text))
             .join('\n');
+        }
+
+        // decryptText returns its input when the key is wrong. Leave the meeting alone
+        // rather than have the AI summarise ciphertext.
+        if (isEncrypted(fullText)) {
+          console.error(`[Transcript] Could not decrypt meeting ${meeting._id}; check ENCRYPTION_KEY.`);
+          continue;
         }
 
         if (!fullText || fullText.trim().length < 20) {
@@ -133,7 +143,7 @@ export const processTranscriptQueue = async () => {
           }
         }
 
-        meeting.summary = summary;
+        meeting.summary = encryptText(summary);
         await meeting.save();
         // console.log(`✅ [Transcript] Processed meeting ${meeting._id}: "${meeting.title}"`);
 
@@ -167,6 +177,16 @@ export const processTranscriptQueue = async () => {
 
 // 3. Initialize transcript background processor
 export const initTranscriptProcessor = () => {
+  // Calls that ended on Vercel, or while this server slept, are waiting in the queue.
+  cron.schedule('* * * * *', async () => {
+    try {
+      const { processPendingMeetings } = await import('../controllers/meetingController');
+      await processPendingMeetings();
+    } catch (err) {
+      console.error('[Meeting AI] queue error:', err);
+    }
+  });
+
   // Run every 5 minutes. The re-embed pass rides along so brain documents whose
   // Pinecone upsert failed (embedStatus: 'failed') heal automatically.
   cron.schedule('*/5 * * * *', async () => {

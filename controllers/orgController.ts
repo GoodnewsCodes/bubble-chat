@@ -1,3 +1,4 @@
+import { decryptText } from '../utils/encryption';
 import { Request, Response } from 'express';
 import { OrgDocument } from '../models/orgDocument';
 import { Organization } from '../models/organizations';
@@ -966,8 +967,8 @@ export const getOrgTranscripts = async (req: AuthRequest, res: Response): Promis
       endedAt: m.endedAt,
       duration: m.duration,
       host: m.host,
-      transcriptRaw: m.transcriptRaw || '',
-      summary: m.summary || '',
+      transcriptRaw: decryptText(m.transcriptRaw) || '',
+      summary: decryptText(m.summary) || '',
       actionItems: m.actionItems || []
     }));
 

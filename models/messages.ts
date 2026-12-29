@@ -31,7 +31,7 @@ export interface IMessage extends Document {
   envelopes?: {
     recipientUserId: mongoose.Types.ObjectId;
     recipientDeviceId: string;
-    type: 'prekey' | 'whisper' | 'senderkey' | 'sealed';
+    type: 'prekey' | 'message' | 'group' | 'sealed';
     body: string; // base64 ciphertext
   }[];
   // Group re-key generation this message was encrypted under (matches the
@@ -158,7 +158,7 @@ const MessageSchema: Schema<IMessage> = new Schema(
       {
         recipientUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         recipientDeviceId: { type: String },
-        type: { type: String, enum: ['prekey', 'whisper', 'senderkey', 'sealed'] },
+        type: { type: String, enum: ['prekey', 'message', 'group', 'whisper', 'senderkey', 'sealed'] },
         body: { type: String },
       },
     ],

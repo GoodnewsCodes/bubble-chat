@@ -41,7 +41,8 @@ export interface IMeeting extends Document {
   roomId: string;
   title: string;
   host: mongoose.Types.ObjectId;
-  attendees: mongoose.Types.ObjectId[];
+  attendees: mongoose.Types.ObjectId[]; // everyone rung or admitted
+  joined: mongoose.Types.ObjectId[];    // those who actually came in
   attendeeNames?: string[];
 
   // Conversation that triggered this meeting (1:1 call, group call from a chat,
@@ -78,6 +79,11 @@ export interface IMeeting extends Document {
   // live speech-recognition transcript is empty/thin.
   recordingKey?: string;
   egressId?: string; // running egress id — used to stop the recording on meeting end
+
+  // Post-call AI. The API records the request; an always-on backend claims it once.
+  aiStatus?: 'pending' | 'processing' | 'done';
+  aiClaimedAt?: Date;
+  aiOptions?: { userId?: string; saveToStorage: boolean; sendEmail: boolean };
 
   // ── NEW: rich shared-file records ─────────────────────────────────────────
   filesShared: ISharedFile[];
@@ -147,6 +153,7 @@ const MeetingSchema = new Schema<IMeeting>(
     title: { type: String, default: 'Untitled Meeting' },
     host: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     attendees: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+    joined: [{ type: Schema.Types.ObjectId, ref: 'User' }],
     attendeeNames: [{ type: String }],
     chatId: { type: Schema.Types.ObjectId, ref: 'Conversation', index: true },
 
@@ -170,6 +177,11 @@ const MeetingSchema = new Schema<IMeeting>(
     summary: { type: String },
     recordingKey: { type: String },
     egressId: { type: String },
+    aiStatus: { type: String, enum: ['pending', 'processing', 'done'] },
+    aiClaimedAt: { type: Date },
+    aiOptions: {
+      type: new Schema({ userId: String, saveToStorage: Boolean, sendEmail: Boolean }, { _id: false }),
+    },
     actionItems: [ActionItemSchema],
 
     filesShared: [SharedFileSchema],
@@ -184,6 +196,7 @@ const MeetingSchema = new Schema<IMeeting>(
   { timestamps: true }
 );
 
+MeetingSchema.index({ aiStatus: 1, endedAt: 1 });
 MeetingSchema.index({ host: 1, createdAt: -1 });
 MeetingSchema.index({ attendees: 1, createdAt: -1 });
 // At most ONE live meeting per room. Caller + callee create the meeting near-

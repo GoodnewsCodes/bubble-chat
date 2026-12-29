@@ -1137,7 +1137,11 @@ export const listOrgDocs = async (req: Request, res: Response): Promise<void> =>
       ? {}
       : { accessLevel: { $in: ['public', 'restricted'] } };
 
-    let query: Record<string, any> = { ...accessFilter };
+    const { resolveUserOrg } = await import('../utils/orgResolver');
+    const org = user && await resolveUserOrg(user);
+    if (!org) { res.status(200).json({ docs: [], total: 0, page: parseInt(page), limit: parseInt(limit) }); return; }
+
+    let query: Record<string, any> = { ...accessFilter, organizationId: org._id };
     if (department) query.department = department.toLowerCase();
     if (userRole === 'admin' && accessLevel) query.accessLevel = accessLevel;
 
@@ -1192,7 +1196,9 @@ export const getOrgDoc = async (req: Request, res: Response): Promise<void> => {
       ? {}
       : { accessLevel: { $in: ['public', 'restricted'] } };
 
-    const doc = await OrgDocument.findOne({ _id: req.params.id, ...accessFilter }).lean();
+    const { resolveUserOrg } = await import('../utils/orgResolver');
+    const org = user && await resolveUserOrg(user);
+    const doc = org && await OrgDocument.findOne({ _id: req.params.id, ...accessFilter, organizationId: org._id }).lean();
     if (!doc) { res.status(404).json({ error: 'Document not found or access denied.' }); return; }
 
     const decryptedDoc = {
@@ -1722,7 +1728,7 @@ export const aidaDraft = async (req: Request, res: Response): Promise<void> => {
     const meetingContext = meetings
       .map((m: any) => {
         const when = m.endedAt ? new Date(m.endedAt).toLocaleDateString() : '';
-        const body = (m.summary || m.transcriptRaw || '').slice(0, 1200);
+        const body = (decryptText(m.summary) || decryptText(m.transcriptRaw) || '').slice(0, 1200);
         return `Meeting "${m.title}"${when ? ` (${when})` : ''}:\n${body}`;
       })
       .join('\n\n');

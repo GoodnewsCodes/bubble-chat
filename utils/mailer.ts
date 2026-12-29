@@ -211,6 +211,18 @@ export const sendMessageRequestEmail = async (to: string, targetName: string, se
   return await sendMail(to, subject, html);
 };
 
+type RecapItem = { text: string; assignedToName?: string | null };
+
+/** Meeting titles, names and AI text go into HTML, so they must not be able to add markup. */
+const escapeHtml = (text: string) =>
+  String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+
+const markdownFile = (filename: string, text: string) => ({ filename, content: Buffer.from(text).toString('base64') });
+
+const summaryFile = (title: string, date: string, summary: string, items: RecapItem[] = []) =>
+  markdownFile('summary.md', `# ${title}\n\n${date}\n\n## Summary\n\n${summary || 'No summary is available.'}\n\n## Action items\n\n${
+    items.map(item => `- ${item.text}${item.assignedToName ? ` (${item.assignedToName})` : ''}`).join('\n') || 'None'}\n`);
+
 /**
  * Send meeting transcripts & AI summaries to participants in light lavender theme
  */
@@ -244,8 +256,8 @@ export const sendMeetingTranscriptEmail = async (
               ${idx + 1}
             </div>
             <div>
-              <p style="margin: 0; font-size: 13.5px; color: #1f2030; line-height: 1.5;">${ai.text}</p>
-              ${ai.assignedToName ? `<p style="margin: 4px 0 0; font-size: 11px; font-weight: 700; color: #6c5ce7;">@ ${ai.assignedToName}</p>` : ''}
+              <p style="margin: 0; font-size: 13.5px; color: #1f2030; line-height: 1.5;">${escapeHtml(ai.text)}</p>
+              ${ai.assignedToName ? `<p style="margin: 4px 0 0; font-size: 11px; font-weight: 700; color: #6c5ce7;">@ ${escapeHtml(ai.assignedToName)}</p>` : ''}
             </div>
           </div>
         `).join('')}
@@ -257,14 +269,9 @@ export const sendMeetingTranscriptEmail = async (
     ? `
       <div style="background: rgba(108,92,231,0.06); border-left: 4px solid #6c5ce7; border-radius: 18px; padding: 20px 22px; margin-bottom: 24px;">
         <p style="font-size: 11px; font-weight: 800; color: #6c5ce7; letter-spacing: 1px; text-transform: uppercase; margin: 0 0 10px;">🧠 Aida's Meeting Intelligence</p>
-        <p style="font-size: 13.5px; color: #1f2030; line-height: 1.8; margin: 0;">${summary}</p>
+        <p style="font-size: 13.5px; color: #1f2030; line-height: 1.8; margin: 0;">${escapeHtml(summary).replace(/\n/g, '<br />')}</p>
       </div>`
     : '';
-
-  // Attach full transcript as markdown
-  const mdContent = `# Meeting Minutes: ${meetingTitle}\nDate: ${dateStr}\n\n## Summary\n${summary || 'Unavailable'}\n\n## Action Items\n${(actionItems || []).map((ai, i) => `${i + 1}. ${ai.text}${ai.assignedToName ? ` (@ ${ai.assignedToName})` : ''}`).join('\n') || 'None'}\n\n## Full Transcript\n${transcriptRaw || 'No transcript recorded.'}\n`;
-  const attachmentBase64 = Buffer.from(mdContent).toString('base64');
-  const filename = `meeting-minutes-${meetingTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'meeting'}.md`;
 
   const html = `
     <div style="font-family: 'Poppins', 'Segoe UI', Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 0; background-color: #fbfbfe; border-radius: 28px; overflow: hidden; border: 1px solid #eae7fa; box-shadow: 0 15px 35px -5px rgba(108, 92, 231, 0.06);">
@@ -279,9 +286,9 @@ export const sendMeetingTranscriptEmail = async (
         <h2 style="color: #1f2030; font-size: 22px; font-weight: 800; margin: 0 0 6px; font-family: 'Space Grotesk', 'Segoe UI', sans-serif;">Meeting Minutes 📋</h2>
         <p style="font-size: 12px; color: #9a9aab; margin: 0 0 24px;">${dateStr}</p>
 
-        <p style="font-size: 14.5px; line-height: 1.7; color: #4a5568; margin: 0 0 8px;">Hello ${name},</p>
+        <p style="font-size: 14.5px; line-height: 1.7; color: #4a5568; margin: 0 0 8px;">Hello ${escapeHtml(name)},</p>
         <p style="font-size: 14.5px; line-height: 1.7; color: #4a5568; margin: 0 0 28px;">
-          Your meeting <strong style="color: #6c5ce7;">${meetingTitle}</strong> has ended. Here is Aida's full intelligence report:
+          Your meeting <strong style="color: #6c5ce7;">${escapeHtml(meetingTitle)}</strong> has ended. Here is Aida's full intelligence report:
         </p>
 
         ${summaryHtml}
@@ -290,7 +297,7 @@ export const sendMeetingTranscriptEmail = async (
         <!-- Divider -->
         <div style="border-top: 1px solid #eae7fa; margin: 24px 0;"></div>
         <p style="font-size: 12px; color: #9a9aab; margin: 0; text-align: center;">
-          The complete meeting minutes (including full transcript) are attached as a <strong>.md</strong> file for your records.
+          The full transcript (<strong>transcript.md</strong>) and the summary (<strong>summary.md</strong>) are attached.
         </p>
       </div>
 
@@ -302,10 +309,8 @@ export const sendMeetingTranscriptEmail = async (
   `;
 
   return await sendMail(to, subject, html, [
-    {
-      content: attachmentBase64,
-      filename,
-    }
+    markdownFile('transcript.md', `# ${meetingTitle}\n\n${dateStr}\n\n## Transcript\n\n${(transcriptRaw || 'No transcript was recorded.').replace(/\n/g, '\n\n')}\n`),
+    summaryFile(meetingTitle, dateStr, summary || '', actionItems),
   ]);
 };
 
@@ -357,14 +362,14 @@ export const sendWelcomeNewMemberEmail = async (
 };
 
 /**
- * Short "you missed a meeting" recap for org members who did NOT attend, so the
- * whole team stays caught up without receiving the full transcript.
+ * For someone who was invited to a meeting but missed it: the summary, without the transcript.
  */
 export const sendMeetingRecapEmail = async (
   to: string,
   name: string,
   meetingTitle: string,
-  summary: string
+  summary: string,
+  actionItems: RecapItem[] = []
 ) => {
   const subject = `Recap: ${meetingTitle}`;
   const html = `
@@ -374,9 +379,9 @@ export const sendMeetingRecapEmail = async (
         <div style="font-size: 10px; color: rgba(255,255,255,0.75); letter-spacing: 3px; text-transform: uppercase; margin-top: 6px; font-weight: 700;">Meeting Recap</div>
       </div>
       <div style="padding: 32px;">
-        <p style="font-size: 14px; line-height: 1.7; color: #4a5568; margin: 0 0 14px;">Hi ${name}, you weren't in <strong style="color:#6c5ce7;">${meetingTitle}</strong> — here's the short version so you're caught up:</p>
+        <p style="font-size: 14px; line-height: 1.7; color: #4a5568; margin: 0 0 14px;">Hi ${escapeHtml(name)}, you missed <strong style="color:#6c5ce7;">${escapeHtml(meetingTitle)}</strong>. Here is what was covered:</p>
         <div style="background-color: #efedfb; border-left: 5px solid #6c5ce7; padding: 20px; border-radius: 16px; font-size: 14px; line-height: 1.7; color: #2d3748;">
-          ${(summary || 'No summary available.').replace(/\n/g, '<br />')}
+          ${escapeHtml(summary || 'No summary available.').replace(/\n/g, '<br />')}
         </div>
       </div>
       <div style="padding: 20px 32px; background-color: #fbfbfe; border-top: 1px solid #eae7fa; text-align: center;">
@@ -384,7 +389,8 @@ export const sendMeetingRecapEmail = async (
       </div>
     </div>
   `;
-  return await sendMail(to, subject, html);
+  const date = new Date().toLocaleDateString('en-US', { dateStyle: 'long' });
+  return await sendMail(to, subject, html, [summaryFile(meetingTitle, date, summary, actionItems)]);
 };
 
 /**
