@@ -9,10 +9,9 @@ const MONGO_URI = process.env.MONGODB_URI;
 if (!MONGO_URI) throw new Error('MONGODB_URI is required');
 const PREFIX = 'enc:v1:';
 
-const secret =
-  process.env.ENCRYPTION_KEY ||
-  process.env.JWT_KEY ||
-  '8c4e0b519e99a80cbef08342dbef1651e7fb221544a0558b2cd64426dcbeceb37f8d6ea12b18aa2aeb18d8e3c66f685f6bcd55fdeb0b2bf0df95d30907d39d6e';
+// Old one-off script (enc:v1). New data is locked by db/lockedFields.ts with DATA_KEYS instead.
+const secret = process.env.ENCRYPTION_KEY || process.env.JWT_KEY;
+if (!secret) throw new Error('ENCRYPTION_KEY or JWT_KEY is required');
 
 const key = crypto.createHash('sha256').update(secret).digest();
 

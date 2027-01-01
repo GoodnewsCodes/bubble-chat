@@ -554,10 +554,10 @@ export const getEventSuggestions = async (req: Request, res: Response): Promise<
     if (query) {
       const recentEvents = await CalendarEvent.find({
         organizationId: org._id,
-        title: { $regex: query as string, $options: 'i' },
         status: 'ended',
-      }).select('title').limit(5).lean();
-      const eventTitles = recentEvents.map(e => e.title);
+      }).select('title').sort({ startTime: -1 }).limit(500).lean();
+      const wanted = String(query).toLowerCase();
+      const eventTitles = [...new Set(recentEvents.map(e => e.title))].filter(t => t?.toLowerCase().includes(wanted)).slice(0, 5);
       titleSuggestions = [...new Set([...eventTitles, ...titleSuggestions])].slice(0, 6);
     }
 

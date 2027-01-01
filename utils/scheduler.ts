@@ -1,7 +1,7 @@
 import cron from 'node-cron';
 import crypto from 'crypto';
 import { SecurityCode } from '../models/security';
-import { decryptText, encryptText, isEncrypted } from './encryption';
+import { UNREADABLE } from './encryption';
 
 /**
  * Bubble Chat Weekly Security Rotation Service
@@ -79,17 +79,16 @@ export const processTranscriptQueue = async () => {
     for (const meeting of unprocessed) {
       try {
         // Build full transcript text
-        let fullText = decryptText(meeting.transcriptRaw) || '';
+        let fullText = meeting.transcriptRaw || '';
         if (!fullText && meeting.transcriptChunks?.length) {
           fullText = meeting.transcriptChunks
-            .map(c => c.speaker ? `[${c.speaker}]: ${decryptText(c.text)}` : decryptText(c.text))
+            .map(c => c.speaker ? `[${c.speaker}]: ${c.text}` : c.text)
             .join('\n');
         }
 
-        // decryptText returns its input when the key is wrong. Leave the meeting alone
-        // rather than have the AI summarise ciphertext.
-        if (isEncrypted(fullText)) {
-          console.error(`[Transcript] Could not decrypt meeting ${meeting._id}; check ENCRYPTION_KEY.`);
+        // Leave the meeting alone rather than have the AI summarise the "can't be opened" notice.
+        if (fullText.includes(UNREADABLE)) {
+          console.error(`[Transcript] Could not open the transcript of meeting ${meeting._id}.`);
           continue;
         }
 
@@ -143,7 +142,7 @@ export const processTranscriptQueue = async () => {
           }
         }
 
-        meeting.summary = encryptText(summary);
+        meeting.summary = summary;
         await meeting.save();
         // console.log(`✅ [Transcript] Processed meeting ${meeting._id}: "${meeting.title}"`);
 
@@ -176,6 +175,33 @@ export const processTranscriptQueue = async () => {
 };
 
 // 3. Initialize transcript background processor
+/**
+ * LiveKit writes call recordings to storage itself, so they arrive readable. Swap each one for a
+ * locked copy once the call has been over for a while. Only calls from the last day: older
+ * recordings are locked together with the other old data.
+ */
+export const lockNewRecordings = async (): Promise<void> => {
+  const { Meeting } = await import('../models/meeting');
+  const { makeLockedCopy, deleteFromFilebase } = await import('./filebase');
+  const now = Date.now();
+  const meetings = await Meeting.find({
+    status: 'ended',
+    endedAt: { $gt: new Date(now - 24 * 60 * 60 * 1000), $lt: new Date(now - 15 * 60 * 1000) },
+    aiStatus: { $nin: ['pending', 'processing'] },
+    recordingKey: { $exists: true, $nin: [null, ''], $not: /(^|\/)locked\// },
+  }).select('recordingKey').limit(10);
+  for (const meeting of meetings) {
+    const original = meeting.recordingKey!;
+    try {
+      const copy = await makeLockedCopy(original);
+      await Meeting.updateOne({ _id: meeting._id }, { $set: { recordingKey: `${copy.bucket}/${copy.key}` } });
+      await deleteFromFilebase(original);
+    } catch (err: any) {
+      console.error(`[Recording] Could not lock the recording of meeting ${meeting._id}: ${err?.message}`);
+    }
+  }
+};
+
 export const initTranscriptProcessor = () => {
   // Calls that ended on Vercel, or while this server slept, are waiting in the queue.
   cron.schedule('* * * * *', async () => {
@@ -197,6 +223,7 @@ export const initTranscriptProcessor = () => {
     } catch (err) {
       console.error('❌ [BrainIngest] re-embed pass error:', err);
     }
+    await lockNewRecordings().catch(err => console.error('[Recording] lock pass error:', err));
   });
 
   // Run once at startup

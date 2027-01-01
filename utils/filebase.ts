@@ -5,7 +5,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Response } from 'express';
-import { Readable } from 'stream';
+import crypto from 'crypto';
+import { Readable, pipeline } from 'stream';
+import { isLockedPath, lockedPath, lockBuffer, LockStream, UnlockStream, originalSize, pieceRange, PieceRange, hasValidSignature, isStorageUrl } from './fileLock';
 import dotenv from 'dotenv';
 dotenv.config();
 
@@ -592,6 +594,13 @@ const probeBucketsForKey = (key: string, buckets: string[]): Promise<string | nu
   return probe;
 };
 
+/** Profile, background and group pictures. */
+export const isPublicPicture = (key: string): boolean => /^(avatars|backgrounds|uploads)\//.test(key) && !key.includes('..');
+
+/** May whoever holds this link open the file? Pictures yes; anything else needs a link we signed. */
+export const canOpenFile = (url: string): boolean =>
+  isStorageUrl(url) && (isPublicPicture(extractBucketAndKey(url).key) || hasValidSignature(url));
+
 // ─── LOAD-BALANCED UPLOAD (FILEBASE ONLY) ────────────────────────────────────
 
 /**
@@ -601,12 +610,18 @@ const probeBucketsForKey = (key: string, buckets: string[]): Promise<string | nu
  * and the upload automatically retries against the next healthy bucket in the pool.
  *
  * NOTE: All uploads are strictly uploaded to Filebase S3 only (no local storage).
+ *
+ * Files are locked before they leave the server (see ./fileLock), so the storage company and anyone
+ * who gets into the bucket can't open them. Profile and group pictures are not: they are shown to
+ * everyone, and phones load them straight from storage.
  */
 export const uploadToFilebase = async (
   fileData: Buffer | fs.ReadStream,
-  fileKey: string,
+  originalKey: string,
   contentType: string
 ): Promise<{ url: string; key: string; bucket: string }> => {
+  const locked = !isPublicPicture(originalKey);
+  const fileKey = locked ? lockedPath(originalKey) : originalKey;
   const config = getBucketConfig();
 
   if (config.activeBuckets.length === 0) {
@@ -632,6 +647,8 @@ export const uploadToFilebase = async (
     }
   }
 
+  if (locked && Buffer.isBuffer(preparedData)) preparedData = await lockBuffer(fileKey, preparedData);
+
   // Get prioritized list of upload target buckets (selected strategy first, then failover standbys)
   const candidateBuckets = bucketLoadBalancer.selectUploadCandidates();
   let lastError: any = null;
@@ -643,11 +660,13 @@ export const uploadToFilebase = async (
     bucketLoadBalancer.recordUploadStart(targetBucket);
 
     try {
-      let bodyData = preparedData;
+      let bodyData: Buffer | Readable = preparedData;
       // If retrying with a large stream (>50MB), recreate stream from disk if path exists
       if (i > 0 && sourceFilePath && fs.existsSync(sourceFilePath)) {
         bodyData = fs.createReadStream(sourceFilePath);
       }
+
+      if (locked && !Buffer.isBuffer(bodyData)) bodyData = pipeline(bodyData, new LockStream(fileKey), () => {});
 
       const upload = new Upload({
         client,
@@ -730,6 +749,19 @@ export const getSignedMediaUrlCached = async (keyOrUrl: string): Promise<string>
   }
 };
 
+const lockedSizes = new Map<string, number>();
+/** The real size of a locked file. Video players ask for many parts of the same file, so remember it. */
+const lockedFileSize = async (client: S3Client, bucket: string, key: string): Promise<number> => {
+  let size = lockedSizes.get(key);
+  if (size === undefined) {
+    const { ContentLength } = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    size = originalSize(ContentLength || 0);
+    if (lockedSizes.size >= 5000) lockedSizes.clear();
+    lockedSizes.set(key, size);
+  }
+  return size;
+};
+
 // ─── STREAMING & PROXYING ────────────────────────────────────────────────────
 
 /**
@@ -748,6 +780,7 @@ export const streamS3Object = async (
   }
 
   const { bucket: resolvedBucket, key } = await resolveBucketForKey(keyOrUrl);
+  const inBucket = !!extractBucketAndKey(keyOrUrl).bucket;
 
   // Helper to locate a local file across all potential upload directories
   const findLocalPath = (fileIdentifier: string): string | null => {
@@ -768,8 +801,6 @@ export const streamS3Object = async (
       path.join(process.cwd(), 'uploads', decoded),
       path.join(process.cwd(), 'Backend', 'uploads', raw),
       path.join(process.cwd(), 'Backend', 'uploads', decoded),
-      path.join(os.tmpdir(), raw),
-      path.join(os.tmpdir(), decoded),
     ];
 
     for (const c of candidates) {
@@ -779,7 +810,7 @@ export const streamS3Object = async (
   };
 
   // Handle local fallback files directly
-  if (key.startsWith('/uploads/') || key.startsWith('uploads/') || keyOrUrl.includes('/uploads/')) {
+  if (!inBucket && (key.startsWith('/uploads/') || key.startsWith('uploads/') || keyOrUrl.includes('/uploads/'))) {
     const localPath = findLocalPath(key);
     if (localPath) {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -811,14 +842,30 @@ export const streamS3Object = async (
     const client = getS3ClientForBucket(currentBucket);
 
     try {
+      // A locked file is stored in pieces, so a request for part of it needs the pieces around it.
+      const locked = isLockedPath(key);
+      let pieces: PieceRange | null = null;
+      if (locked && range) {
+        const size = await lockedFileSize(client, currentBucket, key);
+        pieces = pieceRange(range, size);
+        if (!pieces) { res.status(416).setHeader('Content-Range', `bytes */${size}`); res.end(); return; }
+      }
       const command = new GetObjectCommand({
         Bucket: currentBucket,
         Key: key,
-        ...(range && { Range: range }),
+        ...(range && { Range: pieces ? pieces.storedRange : range }),
         ...(downloadName && { ResponseContentDisposition: `attachment; filename="${downloadName}"` }),
       });
 
       const response = await client.send(command);
+      if (locked) {
+        if (pieces) {
+          response.ContentLength = pieces.end - pieces.start + 1;
+          response.ContentRange = `bytes ${pieces.start}-${pieces.end}/${await lockedFileSize(client, currentBucket, key)}`;
+        } else {
+          response.ContentLength = originalSize(response.ContentLength!);
+        }
+      }
 
       // Successfully retrieved! Cache bucket association for future instant lookups
       setCachedBucket(key, currentBucket).catch(() => {});
@@ -841,7 +888,7 @@ export const streamS3Object = async (
       res.setHeader('Access-Control-Allow-Origin', '*');
 
       if (!range) {
-        res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+        res.setHeader('Cache-Control', `${isPublicPicture(key) ? 'public' : 'private'}, max-age=86400, stale-while-revalidate=604800`);
         res.setHeader('Vary', 'Accept-Encoding');
       }
 
@@ -850,7 +897,8 @@ export const streamS3Object = async (
         res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Type');
       }
 
-      const stream = response.Body as Readable;
+      const body = response.Body as Readable;
+      const stream: Readable = locked ? pipeline(body, new UnlockStream(key, pieces || undefined), () => {}) as unknown as Readable : body;
       // Destroy the S3 body if the client disconnects, and never leave an unhandled stream error
       res.on('close', () => stream.destroy());
       stream.on('error', err => {
@@ -897,6 +945,38 @@ export const streamS3Object = async (
     res.status(404).json({ message: 'File not found on storage server' });
   } else {
     res.status(500).json({ message: 'Error streaming file: ' + (lastError?.message || 'Unknown error') });
+  }
+};
+
+// ─── LOCKING FILES THAT ARE ALREADY STORED ───────────────────────────────────
+
+const hashFile = async (filePath: string): Promise<string> => {
+  const hash = crypto.createHash('sha256');
+  for await (const part of fs.createReadStream(filePath)) hash.update(part as Buffer);
+  return hash.digest('hex');
+};
+
+/**
+ * Store a locked copy of a file that was saved readable (call recordings arrive that way, straight
+ * from LiveKit) and check that it opens to exactly the same content. The original stays: update
+ * whatever points to it first, then delete it.
+ */
+export const makeLockedCopy = async (keyOrUrl: string): Promise<{ url: string; key: string; bucket: string }> => {
+  const { bucket, key } = await resolveBucketForKey(keyOrUrl);
+  if (isLockedPath(key)) throw new Error('This file is already locked');
+  const { ContentType } = await getS3ClientForBucket(bucket).send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+  const original = await downloadS3ObjectToTempFile(keyOrUrl);
+  let check: string | undefined;
+  try {
+    const copy = await uploadToFilebase(fs.createReadStream(original), key, ContentType || 'application/octet-stream');
+    check = await downloadS3ObjectToTempFile(copy.url);
+    if (await hashFile(original) !== await hashFile(check)) {
+      await deleteFromFilebase(copy.url);
+      throw new Error('The locked copy did not match the original');
+    }
+    return copy;
+  } finally {
+    for (const p of [original, check]) if (p) try { fs.unlinkSync(p); } catch { /* already gone */ }
   }
 };
 
@@ -950,10 +1030,9 @@ export const downloadS3ObjectToTempFile = async (keyOrUrl: string): Promise<stri
 
       await new Promise<void>((resolve, reject) => {
         const out = fs.createWriteStream(tmpPath);
-        body.pipe(out);
-        body.on('error', reject);
-        out.on('error', reject);
-        out.on('finish', () => resolve());
+        const finished = (err?: Error | null) => (err ? reject(err) : resolve());
+        if (isLockedPath(key)) pipeline(body, new UnlockStream(key), out, finished);
+        else pipeline(body, out, finished);
       });
 
       setCachedBucket(key, currentBucket).catch(() => {});

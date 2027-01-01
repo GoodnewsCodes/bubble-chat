@@ -2,6 +2,8 @@
 // fails fast in production instead of crashing on the first user-facing request
 // (Whisper, LiveKit, S3, Pinecone, DeepSeek).
 
+import { assertDataKeys } from './encryption';
+
 type EnvSpec = {
   name: string;
   /** What breaks if this is missing — used in the boot log. */
@@ -35,6 +37,8 @@ const isMissing = (name: string): boolean => {
  * In dev, logs a loud warning and continues so the team can iterate without all secrets.
  */
 export const assertCriticalEnv = (): void => {
+  // Never start without the keys that lock the database: messages would fail or be saved readable.
+  assertDataKeys();
   // Some deploys use the legacy JWT_REFRESH_SECRET name; normalize so the
   // CRITICAL check (and every consumer) can rely on JWT_REFRESH_KEY.
   if (!process.env.JWT_REFRESH_KEY && process.env.JWT_REFRESH_SECRET) {

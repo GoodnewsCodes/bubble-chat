@@ -1,5 +1,5 @@
-import { decryptText } from '../utils/encryption';
 import { grantRoomAccess, isValidInvite, mayEnterRoom } from '../utils/roomAccess';
+import { signFileUrl } from '../utils/fileLock';
 import { Request, Response } from 'express';
 import CallLog from '../models/callLog';
 
@@ -159,12 +159,12 @@ export const getRoomTranscript = async (req: Request, res: Response) => {
       // Full transcript with speaker attribution
       transcript: (meeting.transcriptChunks || []).map((chunk: any) => ({
         speaker: chunk.speaker || 'Unknown',
-        text: decryptText(chunk.text),
+        text: chunk.text,
         timestamp: chunk.timestamp,
       })),
 
       // AI-generated summary
-      summary: decryptText(meeting.summary) || null,
+      summary: meeting.summary || null,
 
       // Action items / tasks assigned
       actionItems: (meeting.actionItems || []).map((item: any) => ({
@@ -182,7 +182,7 @@ export const getRoomTranscript = async (req: Request, res: Response) => {
         mimeType: f.mimeType,
         fileSize: f.fileSize,
         uploadedBy: f.uploadedBy,
-        fileUrl: f.fileUrl, // proxy URL used for preview/download
+        fileUrl: signFileUrl(f.fileUrl), // proxy URL used for preview/download
         createdAt: f.createdAt,
       })),
     };

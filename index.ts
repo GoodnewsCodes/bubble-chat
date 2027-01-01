@@ -176,7 +176,8 @@ app.use((req: any, res: any, next: any) => {
 // JSON Parsing Error Handler
 app.use((err: any, req: any, res: any, next: any) => {
   if (err instanceof SyntaxError && 'body' in err) {
-    console.error('❌ JSON Syntax Error:', err.message);
+    // err.message quotes part of the request, which may be a private message.
+    console.error('❌ JSON Syntax Error:', req.method, req.path);
     return res.status(400).json({ message: 'Invalid JSON payload: ' + err.message });
   }
   next();
@@ -435,13 +436,14 @@ process.on('unhandledRejection', (reason) => {
 
 // Middleware to log incoming HTTP requests in production logs
 app.use((req: Request, _res: Response, next: any) => {
-  console.log(`[HTTP Request] ${req.method} ${req.url}`);
+  // Path only: what follows the "?" can hold search words, signed file links and join tokens.
+  console.log(`[HTTP Request] ${req.method} ${req.path}`);
   next();
 });
 
 // Catch-all error handler with full stack trace & error detail logging for production debugging
 app.use((err: any, req: Request, res: Response, _next: any) => {
-  console.error(`🔥 [EXPRESS ERROR] ${req.method} ${req.url}:`, err);
+  console.error(`🔥 [EXPRESS ERROR] ${req.method} ${req.path}:`, err?.stack || err);
   if (err?.name === 'MulterError') {
     const messages: Record<string, string> = {
       LIMIT_FILE_SIZE: 'File is too large.',

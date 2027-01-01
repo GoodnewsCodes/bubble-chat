@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface IMessage extends Document {
   sender: mongoose.Types.ObjectId;
@@ -268,5 +269,8 @@ MessageSchema.index({ chat: 1, readBy: 1 });
 
 // Delivery catch-up queries (deliveredTo: { $ne: userId }) run on history fetch.
 MessageSchema.index({ chat: 1, deliveredTo: 1 });
+
+// Unreadable in the database without DATA_KEYS
+MessageSchema.plugin(lockFields, { paths: ['content', 'edit_history.content', 'transcript', 'location'] });
 
 export const Message = mongoose.model<IMessage>('Message', MessageSchema);

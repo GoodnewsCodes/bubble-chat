@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
+import path from 'path';
 import { Story } from '../models/stories';
-import { uploadToFilebase, getSignedMediaUrl, extractKeyFromUrl, streamS3Object } from '../utils/filebase';
+import { uploadToFilebase, getSignedMediaUrl, extractKeyFromUrl, streamS3Object, canOpenFile } from '../utils/filebase';
+import { signFileUrl } from '../utils/fileLock';
 import { AuthRequest } from './userController';
 import * as fs from 'fs';
 
@@ -19,7 +21,7 @@ const formatAuthor = (u: any) => ({
 const formatStory = (s: any) => ({
   id: s._id,
   mediaType: s.mediaType,
-  mediaUrl: s.mediaUrl || null,
+  mediaUrl: signFileUrl(s.mediaUrl) || null,
   textContent: s.textContent || null,
   author: s.author ? formatAuthor(s.author) : null,
   
@@ -70,7 +72,7 @@ export const uploadStory = async (req: AuthRequest, res: Response): Promise<void
     let mediaType: 'image' | 'video' | 'audio' | 'text' = 'text';
 
     if (file) {
-      const fileKey = `media/stories/${req.user._id}/${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+      const fileKey = `media/stories/${req.user._id}/${Date.now()}${path.extname(file.originalname).replace(/[^a-zA-Z0-9.]/g, '')}`;
       // Use createReadStream (diskStorage) — NOT file.buffer
       const stream = fs.createReadStream(file.path);
       const { url } = await uploadToFilebase(stream, fileKey, file.mimetype);
@@ -142,6 +144,7 @@ export const proxyStoryMedia = async (req: Request, res: Response): Promise<void
   try {
     const rawUrl = req.query.url as string;
     if (!rawUrl) { res.status(400).json({ message: 'Missing url parameter' }); return; }
+    if (!canOpenFile(rawUrl)) { res.status(403).json({ message: 'This link is not valid or has expired.' }); return; }
     await streamS3Object(rawUrl, res);
   } catch (error: any) {
     res.status(500).json({ message: 'Failed to stream story media: ' + error.message });

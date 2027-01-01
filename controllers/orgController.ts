@@ -1,10 +1,10 @@
-import { decryptText } from '../utils/encryption';
 import { Request, Response } from 'express';
 import { OrgDocument } from '../models/orgDocument';
 import { Organization } from '../models/organizations';
 import { User } from '../models/users';
 import { chunkText, generateEmbedding, embeddingsConfigured } from '../utils/embeddings';
 import { upsertVectors, deleteVectors, hasPinecone } from '../utils/pinecone';
+import { resolveUserOrg } from '../utils/orgResolver';
 import { ingestToBrain, BrainSourceKind } from '../utils/brainIngest';
 import { extractTextFromFile } from '../utils/fileText';
 import * as crypto from 'crypto';
@@ -440,10 +440,18 @@ export const listDocuments = async (req: AuthRequest, res: Response): Promise<vo
  */
 export const deleteDocument = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const doc = await OrgDocument.findById(req.params.id);
+    const user = req.user as any;
+    const org = await resolveUserOrg(user);
+    const doc = org && await OrgDocument.findOne({ _id: req.params.id, organizationId: org._id });
     if (!doc) { res.status(404).json({ error: 'Document not found' }); return; }
 
-    if (doc.pineconeIds.length > 0) await deleteVectors(doc.pineconeIds);
+    const mayDelete = user.role === 'admin' || String(org.owner) === String(user._id) || String(doc.createdBy) === String(user._id);
+    if (!mayDelete) { res.status(403).json({ error: 'Only the person who added this document or an admin can delete it.' }); return; }
+
+    if (doc.pineconeIds.length > 0) {
+      await deleteVectors(doc.pineconeIds, org.pineconeNamespace || `org-${org._id}`);
+      await deleteVectors(doc.pineconeIds); // older documents were stored outside a namespace
+    }
     await doc.deleteOne();
 
     res.status(200).json({ message: 'Document deleted.' });
@@ -967,8 +975,8 @@ export const getOrgTranscripts = async (req: AuthRequest, res: Response): Promis
       endedAt: m.endedAt,
       duration: m.duration,
       host: m.host,
-      transcriptRaw: decryptText(m.transcriptRaw) || '',
-      summary: decryptText(m.summary) || '',
+      transcriptRaw: m.transcriptRaw || '',
+      summary: m.summary || '',
       actionItems: m.actionItems || []
     }));
 

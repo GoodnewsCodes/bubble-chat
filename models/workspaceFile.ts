@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface IWorkspaceFile extends Document {
   name: string;
@@ -75,9 +76,10 @@ const WorkspaceFileSchema: Schema<IWorkspaceFile> = new Schema(
   { timestamps: true }
 );
 
-// Text search index on name / tags / description
-WorkspaceFileSchema.index({ name: 'text', tags: 'text', description: 'text' });
 // Fast per-user listing
 WorkspaceFileSchema.index({ uploadedBy: 1, workspace: 1, createdAt: -1 });
+
+// Unreadable in the database without DATA_KEYS
+WorkspaceFileSchema.plugin(lockFields, { paths: ['name', 'originalName', 'description'] });
 
 export const WorkspaceFile = mongoose.model<IWorkspaceFile>('WorkspaceFile', WorkspaceFileSchema);

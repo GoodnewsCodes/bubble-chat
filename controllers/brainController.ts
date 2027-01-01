@@ -9,8 +9,8 @@ import { chunkText, generateEmbedding } from '../utils/embeddings';
 import { upsertVectors, hasPinecone } from '../utils/pinecone';
 import { transcribeAudio } from '../utils/whisperService';
 import { resolveUserOrg } from '../utils/orgResolver';
+import { openForAida } from '../utils/aidaKey';
 import { updateExpertiseRadar } from './continuityController';
-import { encryptText } from '../utils/encryption';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 import OpenAI from 'openai';
@@ -257,8 +257,8 @@ export const ingest = async (req: Request, res: Response): Promise<any> => {
           extractedText = await fetchUrlText(url);
         } else if (sourceType === 'chat') {
           if (!chatId) throw new Error('Chat ID is required for chat transcript ingestion.');
-          const conversation = await Conversation.findById(chatId);
-          if (!conversation) throw new Error('Conversation not found.');
+          const conversation = await Conversation.findOne({ _id: chatId, users: userId, isGroupChat: true, brainOptIn: true });
+          if (!conversation) throw new Error('Aida can only learn from groups you belong to that switched her on.');
           finalTitle = title || `Chat Transcript: ${conversation.chatName}`;
 
           const messages = await Message.find({ chat: chatId })
@@ -269,7 +269,7 @@ export const ingest = async (req: Request, res: Response): Promise<any> => {
           extractedText = messages
             .map(m => {
               const name = (m.sender as any)?.full_name || (m.sender as any)?.username || 'User';
-              return `[${m.createdAt.toISOString()}] ${name}: ${m.content}`;
+              return `[${m.createdAt.toISOString()}] ${name}: ${m.content || openForAida(m)?.text || ''}`;
             })
             .join('\n');
         }
@@ -350,7 +350,7 @@ export const ingest = async (req: Request, res: Response): Promise<any> => {
         // Save OrgDocument (encrypted at rest)
         const doc = await OrgDocument.create({
           title: finalTitle,
-          content: encryptText(extractedText),
+          content: extractedText,
           department,
           accessLevel: 'public',
           createdBy: userId,

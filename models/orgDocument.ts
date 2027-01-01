@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface IOrgDocument extends Document {
     title: string;
@@ -43,6 +44,8 @@ OrgDocumentSchema.index({ organizationId: 1, createdAt: -1 });
 OrgDocumentSchema.index({ embedStatus: 1, updatedAt: 1 });
 OrgDocumentSchema.index({ organizationId: 1, tags: 1 });
 OrgDocumentSchema.index({ department: 1, accessLevel: 1 });
-OrgDocumentSchema.index({ title: 'text', content: 'text', tags: 'text' });
+
+// Unreadable in the database without DATA_KEYS
+OrgDocumentSchema.plugin(lockFields, { paths: ['title', 'content'] });
 
 export const OrgDocument = mongoose.model<IOrgDocument>('OrgDocument', OrgDocumentSchema);

@@ -13,7 +13,10 @@ import {
   putBackup,
   getBackupMeta,
   restoreBackup,
+  deleteBackup,
+  getAidaKey,
 } from '../controllers/keyController';
+import { handleUpload } from '../middleware/upload';
 
 /**
  * Signal-protocol key directory (E2EE). The server stores only PUBLIC prekey
@@ -27,6 +30,7 @@ router.use(passport.authenticate('jwt', { session: false }));
 // Devices
 router.post('/devices', registerDevice);
 router.get('/devices/:userId', listDevices);
+router.get('/aida', getAidaKey);
 router.delete('/devices/:deviceId', revokeDevice);
 
 // Prekeys
@@ -39,7 +43,8 @@ router.post('/sender-keys', postSenderKeys);
 router.get('/sender-keys', getSenderKeys);
 
 // Encrypted full-account backup (restore-on-re-login)
-router.post('/backup', putBackup);
+router.post('/backup', handleUpload.single('file'), putBackup);
+router.delete('/backup', deleteBackup);
 router.get('/backup', getBackupMeta);
 router.post('/backup/restore', restoreBackup);
 

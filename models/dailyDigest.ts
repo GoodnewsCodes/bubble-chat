@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface IDigestItem {
   type: 'event' | 'action_item' | 'decision' | 'heads_up';
@@ -78,5 +79,19 @@ const DailyDigestSchema = new Schema<IDailyDigest>(
 DailyDigestSchema.index({ userId: 1, date: 1 }, { unique: true });
 DailyDigestSchema.index({ organizationId: 1, date: 1 });
 DailyDigestSchema.index({ pushSent: 1, date: 1 }); // for the push-delivery background job
+
+// Unreadable in the database without DATA_KEYS
+DailyDigestSchema.plugin(lockFields, {
+  paths: [
+    'items.content',
+    'items.sourceTitle',
+    'highConfidenceItems.content',
+    'highConfidenceItems.sourceTitle',
+    'headsUpItems.content',
+    'headsUpItems.sourceTitle',
+    'morningBrief',
+    'yesterdayRecap',
+  ],
+});
 
 export const DailyDigest = mongoose.model<IDailyDigest>('DailyDigest', DailyDigestSchema);

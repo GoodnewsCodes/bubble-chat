@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface ICallLog extends Document {
   user: mongoose.Types.ObjectId;
@@ -27,5 +28,8 @@ const CallLogSchema = new Schema<ICallLog>(
   },
   { timestamps: false }
 );
+
+// Unreadable in the database without DATA_KEYS
+CallLogSchema.plugin(lockFields, { paths: ['agenda', 'notes'] });
 
 export default mongoose.model<ICallLog>('CallLog', CallLogSchema);

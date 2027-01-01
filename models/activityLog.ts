@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export type ActivityAction =
   // Files
@@ -79,5 +80,8 @@ const ActivityLogSchema = new Schema<IActivityLog>(
 
 ActivityLogSchema.index({ actor: 1, createdAt: -1 });
 ActivityLogSchema.index({ createdAt: -1 }); // For admin-level queries
+
+// Unreadable in the database without DATA_KEYS
+ActivityLogSchema.plugin(lockFields, { paths: ['entityLabel', 'metadata'] });
 
 export const ActivityLog = mongoose.model<IActivityLog>('ActivityLog', ActivityLogSchema);

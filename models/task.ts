@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export type TaskType = 'event' | 'task' | 'synced' | 'meeting';
 export type TaskStatus = 'todo' | 'in-progress' | 'done' | 'snoozed' | 'cancelled';
@@ -83,6 +84,9 @@ const TaskSchema = new Schema<ITask>(
 
 TaskSchema.index({ user_id: 1, start_time: 1 });
 TaskSchema.index({ assignedTo: 1, status: 1 });
+
+// Unreadable in the database without DATA_KEYS
+TaskSchema.plugin(lockFields, { paths: ['title', 'description'] });
 
 export const Task = mongoose.model<ITask>('Task', TaskSchema);
 

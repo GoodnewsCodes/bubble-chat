@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface IStory extends Document {
   author: mongoose.Types.ObjectId;
@@ -94,5 +95,8 @@ const StorySchema: Schema<IStory> = new Schema(
 
 // TTL index to automatically delete expired stories from MongoDB
 StorySchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+// Unreadable in the database without DATA_KEYS
+StorySchema.plugin(lockFields, { paths: ['textContent'] });
 
 export const Story = mongoose.model<IStory>('Story', StorySchema);

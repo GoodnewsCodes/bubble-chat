@@ -27,10 +27,9 @@ const call = async (handler: any, req: any) => {
   return out;
 };
 const endCall = async (extra: any) => {
-  const { encryptText } = await import('../utils/encryption');
   const meeting = await m.Meeting.create({
     roomId: `r-${Math.random()}`, title: 'Launch', host: ada._id, type: 'video', startedAt: new Date(), endedAt: new Date(), answeredAt: new Date(),
-    status: 'ended', aiStatus: 'pending', aiOptions: { userId: String(ada._id), saveToStorage: true, sendEmail: true }, transcriptRaw: encryptText(said), ...extra,
+    status: 'ended', aiStatus: 'pending', aiOptions: { userId: String(ada._id), saveToStorage: true, sendEmail: true }, transcriptRaw: said, ...extra,
   });
   await ctl.processMeetingAI(String(meeting._id));
   return meeting;

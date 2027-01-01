@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { signFileUrl, acceptFileUrl } from '../utils/fileLock';
 import fs from 'fs';
 import mongoose from 'mongoose';
 import { Meeting, IMeeting } from '../models/meeting';
@@ -10,7 +11,6 @@ import { logActivity } from './activityLogController';
 import { Organization } from '../models/organizations';
 import { Conversation } from '../models/conversations';
 import { Message } from '../models/messages';
-import { encryptText, decryptText, encryptChunks, decryptChunks } from '../utils/encryption';
 import { recapPeople, recapRecipients, whoJoined } from '../utils/recapPeople';
 import { grantRoomAccess, isValidInvite, mayEnterRoom } from '../utils/roomAccess';
 
@@ -19,6 +19,10 @@ const deepseekClient = new OpenAI({
   baseURL: 'https://api.deepseek.com/v1',
   apiKey: process.env.DEEPSEEK_API_KEY || '',
 });
+
+/** Files shared in a call, each with a link that opens it. */
+const withFileLinks = (files: any[] = []): any[] =>
+  files.map(f => ({ ...(f.toObject?.() ?? f), fileUrl: signFileUrl(f.fileUrl) }));
 
 const hasDeepSeekKey = (): boolean => {
   const key = process.env.DEEPSEEK_API_KEY;
@@ -454,13 +458,7 @@ export const getMeetings = async (
       .populate('filesShared.uploadedBy', 'full_name username avatar')
       .lean();
 
-    const decryptedMeetings = meetings.map((m: any) => ({
-      ...m,
-      summary: m.summary ? decryptText(m.summary) : m.summary,
-      transcriptRaw: m.transcriptRaw ? decryptText(m.transcriptRaw) : m.transcriptRaw,
-    }));
-
-    res.status(200).json({ meetings: decryptedMeetings, page, limit, syncedAt: serverTime.toISOString(), incremental: !!sinceValid });
+    res.status(200).json({ meetings: meetings.map((m: any) => ({ ...m, filesShared: withFileLinks(m.filesShared) })), page, limit, syncedAt: serverTime.toISOString(), incremental: !!sinceValid });
   } catch (err: any) {
     res
       .status(500)
@@ -554,14 +552,7 @@ export const getMeetingById = async (
       console.error('[Meeting] carried-over action items lookup failed:', carryErr);
     }
 
-    const decryptedMeeting = {
-      ...meeting,
-      summary: (meeting as any).summary ? decryptText((meeting as any).summary) : (meeting as any).summary,
-      transcriptRaw: (meeting as any).transcriptRaw ? decryptText((meeting as any).transcriptRaw) : (meeting as any).transcriptRaw,
-      transcriptChunks: (meeting as any).transcriptChunks ? decryptChunks((meeting as any).transcriptChunks) : (meeting as any).transcriptChunks,
-    };
-
-    res.status(200).json({ meeting: decryptedMeeting, carriedOverActionItems });
+    res.status(200).json({ meeting: { ...meeting, filesShared: withFileLinks(meeting.filesShared) }, carriedOverActionItems });
   } catch (err: any) {
     res
       .status(500)
@@ -589,7 +580,7 @@ export const addTranscriptChunk = async (
         // Attribute each chunk to the speaking user. Fall back to the authenticated
         // caller's id since Web Speech only captures the local user's own mic.
         speakerId: c.speakerId || String(userId || ''),
-        text: encryptText(c.text!.trim()),
+        text: c.text!.trim(),
         timestamp: c.timestamp || Date.now(),
       }));
 
@@ -662,13 +653,13 @@ export const addSpeech = async (req: Request, res: Response): Promise<any> => {
     const text = await transcribeSpeech(file.path, {
       language,
       names: ['BubbleSpace', ...people.map((p: any) => p.full_name || p.username).filter(Boolean)],
-      previousText: mySpeech.length ? decryptText(mySpeech[mySpeech.length - 1].text) : '',
+      previousText: mySpeech.length ? mySpeech[mySpeech.length - 1].text : '',
     });
     const speaker = user.full_name || user.username || 'Participant';
     const timestamp = Number(req.body.startedAt) || Date.now();
     if (text) {
       await Meeting.updateOne(mine, {
-        $push: { transcriptChunks: { speaker, speakerId: String(user._id), text: encryptText(text), timestamp } },
+        $push: { transcriptChunks: { speaker, speakerId: String(user._id), text, timestamp } },
       });
     }
     res.status(200).json({ text, speaker, timestamp });
@@ -698,6 +689,8 @@ export const logSharedFile = async (
     if (!name) {
       return res.status(400).json({ message: 'name is required' });
     }
+    const storedUrl = fileUrl ? acceptFileUrl(String(fileUrl)) : undefined;
+    if (storedUrl === null) return res.status(400).json({ message: 'This file link has expired' });
 
     const user = await User.findById(userId).select('full_name username');
     const uploadedByName = user?.full_name || user?.username || 'Unknown';
@@ -714,7 +707,7 @@ export const logSharedFile = async (
             name,
             fileType: fileType || 'file',
             fileSize,
-            fileUrl,
+            fileUrl: storedUrl,
             linkUrl,
             uploadedBy: userId,
             uploadedByName,
@@ -730,7 +723,7 @@ export const logSharedFile = async (
       return res.status(404).json({ message: 'Meeting not found' });
     }
 
-    const added = meeting.filesShared[meeting.filesShared.length - 1];
+    const [added] = withFileLinks(meeting.filesShared.slice(-1));
     res.status(201).json({ message: 'File logged to meeting', file: added });
   } catch (err: any) {
     res
@@ -759,7 +752,7 @@ export const getMeetingFiles = async (
 
     res
       .status(200)
-      .json({ title: meeting.title, files: meeting.filesShared });
+      .json({ title: meeting.title, files: withFileLinks(meeting.filesShared) });
   } catch (err: any) {
     res
       .status(500)
@@ -875,10 +868,10 @@ export const emailTranscriptOnDemand = async (req: Request, res: Response): Prom
       return;
     }
 
-    const decryptedSummary = (meeting as any).summary ? decryptText((meeting as any).summary) : '';
-    const rawTranscript = ((meeting as any).transcriptRaw ? decryptText((meeting as any).transcriptRaw) : '') ||
+    const decryptedSummary = (meeting as any).summary || '';
+    const rawTranscript = (meeting as any).transcriptRaw ||
       ((meeting as any).transcriptChunks || [])
-        .map((c: any) => `${c.speaker ? c.speaker + ': ' : ''}${decryptText(c.text)}`)
+        .map((c: any) => `${c.speaker ? c.speaker + ': ' : ''}${c.text}`)
         .join('\n');
 
     if (!rawTranscript && !decryptedSummary) {
@@ -969,17 +962,17 @@ export const endMeeting = async (
     const rawTranscript =
       meeting.transcriptChunks
         ?.map(
-          (c) => `${c.speaker ? c.speaker + ': ' : ''}${decryptText(c.text)}`
+          (c) => `${c.speaker ? c.speaker + ': ' : ''}${c.text}`
         )
         .join('\n') ||
-      decryptText(req.body.transcriptRaw) ||
+      req.body.transcriptRaw ||
       '';
 
     // Mark as ended immediately — AI runs in background. Store transcriptRaw encrypted at rest.
     meeting.endedAt = endedAt;
     meeting.duration = duration;
     meeting.status = 'ended';
-    meeting.transcriptRaw = encryptText(rawTranscript);
+    meeting.transcriptRaw = rawTranscript;
     meeting.aiStatus = 'pending';
     meeting.aiOptions = await applyTranscriptPolicy(meeting.chatId, { userId: String(userId), saveToStorage, sendEmail });
     await meeting.save();
@@ -1048,13 +1041,13 @@ export const autoEndMeetingByRoomId = async (roomId: string): Promise<void> => {
     );
     const rawTranscript =
       meeting.transcriptChunks
-        ?.map((c) => `${c.speaker ? c.speaker + ': ' : ''}${decryptText(c.text)}`)
+        ?.map((c) => `${c.speaker ? c.speaker + ': ' : ''}${c.text}`)
         .join('\n') || '';
 
     meeting.endedAt = endedAt;
     meeting.duration = duration;
     meeting.status = 'ended';
-    meeting.transcriptRaw = encryptText(rawTranscript);
+    meeting.transcriptRaw = rawTranscript;
     meeting.aiStatus = 'pending';
     // No explicit user chose save/email preferences here — default to saving the
     // transcript to storage (so the history isn't silently lost) without emailing
@@ -1124,9 +1117,9 @@ const scheduleMeetingAI = (meetingId: string) => {
 const compileTranscript = (meeting: any): string => {
   const spoken = [...(meeting.transcriptChunks || [])]
     .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
-    .map((c) => `${c.speaker ? c.speaker + ': ' : ''}${decryptText(c.text)}`)
+    .map((c) => `${c.speaker ? c.speaker + ': ' : ''}${c.text}`)
     .join('\n');
-  return spoken || decryptText(meeting.transcriptRaw) || '';
+  return spoken || meeting.transcriptRaw || '';
 };
 
 /** Claim one ended meeting and process it. Safe to call from several servers at once. */
@@ -1146,7 +1139,7 @@ export const processMeetingAI = async (meetingId: string): Promise<boolean> => {
   if (!meeting) return false;
 
   const transcript = compileTranscript(meeting);
-  await Meeting.updateOne({ _id: meeting._id }, { $set: { transcriptRaw: encryptText(transcript) } });
+  await Meeting.updateOne({ _id: meeting._id }, { $set: { transcriptRaw: transcript } });
   const { userId, saveToStorage = true, sendEmail = false } = meeting.aiOptions || {};
   await runBackgroundMeetingAI(meeting, transcript, userId || String(meeting.host), saveToStorage, sendEmail);
   await Meeting.updateOne({ _id: meeting._id }, { $set: { aiStatus: 'done' } });
@@ -1255,7 +1248,7 @@ export const runBackgroundMeetingAI = async (
         const fromAudio = await transcribeMeetingRecording(meeting.recordingKey);
         if (fromAudio && fromAudio.trim()) {
           rawTranscript = fromAudio;
-          await Meeting.findByIdAndUpdate(meeting._id, { $set: { transcriptRaw: encryptText(fromAudio) } });
+          await Meeting.findByIdAndUpdate(meeting._id, { $set: { transcriptRaw: fromAudio } });
           // console.log(`[Meeting AI] Transcribed Egress recording for meeting ${meeting._id} (${fromAudio.length} chars).`);
         }
       } catch (whisperErr) {
@@ -1307,7 +1300,7 @@ export const runBackgroundMeetingAI = async (
     // Persist AI results (summary encrypted at rest)
     await Meeting.findByIdAndUpdate(meeting._id, {
       $set: {
-        summary: encryptText(intelligence.summary),
+        summary: intelligence.summary,
         actionItems: resolvedActionItems,
       },
     });
@@ -1386,7 +1379,7 @@ export const runBackgroundMeetingAI = async (
 
         await OrgDocument.create({
           title: minutesTitle,
-          content: encryptText(minutesContent),
+          content: minutesContent,
           department: 'general',
           accessLevel: 'public',
           createdBy: meeting.host,
@@ -1652,8 +1645,8 @@ export const transcribeUpload = async (
       .join('\n');
 
     // Overwrite meeting transcript fields
-    meeting.transcriptChunks = encryptChunks(annotatedChunks);
-    meeting.transcriptRaw = encryptText(rawTranscript);
+    meeting.transcriptChunks = annotatedChunks;
+    meeting.transcriptRaw = rawTranscript;
     meeting.status = 'ended';
     meeting.endedAt = new Date();
     if (!meeting.duration && chunks.length > 0) {
@@ -1698,7 +1691,7 @@ export const getMeetingActionItems = async (
 
     res.status(200).json({
       title: meeting.title,
-      summary: decryptText(meeting.summary),
+      summary: meeting.summary,
       actionItems: meeting.actionItems,
     });
   } catch (err: any) {
@@ -1739,9 +1732,9 @@ export const downloadTranscriptMarkdown = async (req: Request, res: Response): P
 
     const transcriptBody = chunks.length > 0
       ? chunks
-        .map((c) => `${fmtTimestamp(c.timestamp)} **${c.speaker || 'Speaker'}**: ${decryptText(c.text)}`)
+        .map((c) => `${fmtTimestamp(c.timestamp)} **${c.speaker || 'Speaker'}**: ${c.text}`)
         .join('\n\n')
-      : (meeting.transcriptRaw ? decryptText(meeting.transcriptRaw) : '_No transcript captured._');
+      : (meeting.transcriptRaw || '_No transcript captured._');
 
     const decisions = ''; // future: surface meeting.summary structured decisions
     const actionItems = (meeting.actionItems || [])
@@ -1759,7 +1752,7 @@ export const downloadTranscriptMarkdown = async (req: Request, res: Response): P
       attendeeLines || '_No attendees recorded._',
       ``,
       `## Summary`,
-      (meeting.summary ? decryptText(meeting.summary) : '_Summary not yet generated._'),
+      (meeting.summary || '_Summary not yet generated._'),
       ``,
       decisions ? `## Decisions\n${decisions}\n` : '',
       `## Action Items`,

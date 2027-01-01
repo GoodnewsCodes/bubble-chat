@@ -11,9 +11,10 @@ import { Message } from '../models/messages';
 import Post from '../models/post';
 import mongoose from 'mongoose';
 import { queryVectors, hasPinecone } from '../utils/pinecone';
+import { searchLocked } from '../utils/lockedSearch';
+import { openForAida } from '../utils/aidaKey';
 import { generateEmbedding } from '../utils/embeddings';
 import { Organization } from '../models/organizations';
-import { encryptText, decryptText } from '../utils/encryption';
 
 // ─── Message text resolution ─────────────────────────────────────────────────
 // E2EE removed: messages are plaintext. DM content, however, stays off-limits to
@@ -23,10 +24,19 @@ const resolveMessageText = async (
   _conversationId: string,
   isGroupChat: boolean
 ): Promise<string | null> => {
-  if (!m?.content) return m?.content ?? null;
   if (!isGroupChat) return null; // private DM — off-limits to the Brain
-  return m.content;
+  return m?.content || openForAida(m)?.text || null;
 };
+
+/** A chat this person belongs to and Aida may read: her own chat, or a group that switched her on. */
+const chatAidaMayRead = async (chatId: unknown, userId: any) => {
+  if (!mongoose.Types.ObjectId.isValid(String(chatId))) return null;
+  const conv = await Conversation.findOne({ _id: String(chatId), users: userId }).populate('users', 'full_name username org_role is_bot');
+  if (!conv) return null;
+  const withAida = !conv.isGroupChat && (conv.users as any[]).some(u => u.is_bot);
+  return withAida || (conv.isGroupChat && conv.brainOptIn) ? conv : null;
+};
+const AIDA_OFF = { code: 'AIDA_OFF', message: 'Aida can’t read this chat.' };
 
 /** Map messages → "Sender: text" lines, silently skipping undecryptable ones. */
 const buildTranscriptLines = async (
@@ -186,19 +196,9 @@ const retrieveOrgContext = async (
       accessFilter.accessLevel = { $in: ['public', 'restricted'] };
     }
 
-    // 1. PRIMARY: MongoDB full-text search (uses the text index on title+content+tags)
-    let orgDocs: any[] = [];
-    try {
-      orgDocs = await OrgDocument.find(
-        { $text: { $search: message }, ...accessFilter },
-        { score: { $meta: 'textScore' } }
-      )
-        .sort({ score: { $meta: 'textScore' } })
-        .limit(5)
-        .lean();
-    } catch {
-      // Text index might not be built yet — fall back to tag search
-    }
+    // 1. PRIMARY: word search over the newest documents (they are locked in MongoDB, so it can't search them)
+    const recentDocs: any[] = await OrgDocument.find(accessFilter).sort({ createdAt: -1 }).limit(MAX_SEARCHED_DOCS).lean();
+    let orgDocs = searchLocked(recentDocs, message, [d => d.title, d => d.tags, d => d.content]).slice(0, 5);
 
     // 2. FALLBACK: if text search yields nothing, do a tag/keyword match
     if (orgDocs.length === 0) {
@@ -232,8 +232,7 @@ const retrieveOrgContext = async (
     // Format for DeepSeek context window — include actual content (capped per doc, decrypted)
     const contextText = orgDocs
       .map((doc: any) => {
-        const plain = decryptText(doc.content);
-        const contentSnippet = plain?.substring(0, 2000) || 'No content';
+        const contentSnippet = doc.content?.substring(0, 2000) || 'No content';
         return `--- [DOC: ${doc.title}] (Dept: ${doc.department}, Tags: ${(doc.tags || []).join(', ')}) ---\n${contentSnippet}`;
       })
       .join('\n\n');
@@ -244,6 +243,9 @@ const retrieveOrgContext = async (
     return { context: '', docsFound: 0 };
   }
 };
+
+/** The newest documents looked through in a word search. */
+const MAX_SEARCHED_DOCS = 500;
 
 // ─── Build the full system prompt for AIda ─────────────────────────────────
 const buildAidaSystemPrompt = (
@@ -367,7 +369,10 @@ export const chatWithAidaInConversation = async (req: Request, res: Response): P
 
     // Resolve conversation
     let conv;
-    if (conversationId) conv = await Conversation.findById(conversationId);
+    if (conversationId) {
+      conv = await chatAidaMayRead(conversationId, userId);
+      if (!conv) { res.status(403).json(AIDA_OFF); return; }
+    }
     if (!conv) {
       conv = await Conversation.findOne({
         isGroupChat: false,
@@ -578,8 +583,8 @@ export const summarizeConversation = async (req: Request, res: Response): Promis
     const { id } = req.params;
     const userId = (req.user as any)?._id;
 
-    const conv = await Conversation.findOne({ _id: id, users: userId });
-    if (!conv) { res.status(404).json({ error: 'Conversation not found' }); return; }
+    const conv = await chatAidaMayRead(id, userId);
+    if (!conv) { res.status(403).json(AIDA_OFF); return; }
 
     // For an E2EE DM the caller (a participant) may POST decrypted lines so their
     // own summary request still works. Used transiently, never stored/ingested.
@@ -1147,24 +1152,11 @@ export const listOrgDocs = async (req: Request, res: Response): Promise<void> =>
 
     let docs;
     if (q) {
-      try {
-        docs = await OrgDocument.find(
-          { $text: { $search: q }, ...query },
-          { score: { $meta: 'textScore' } }
-        )
-          .sort({ score: { $meta: 'textScore' } })
-          .skip((parseInt(page) - 1) * parseInt(limit))
-          .limit(parseInt(limit))
-          .select('-content') // don't return full content in list — too heavy
-          .lean();
-      } catch {
-        docs = await OrgDocument.find(query)
-          .sort({ createdAt: -1 })
-          .skip((parseInt(page) - 1) * parseInt(limit))
-          .limit(parseInt(limit))
-          .select('-content')
-          .lean();
-      }
+      const all: any[] = await OrgDocument.find(query).sort({ createdAt: -1 }).limit(MAX_SEARCHED_DOCS).lean();
+      const start = (parseInt(page) - 1) * parseInt(limit);
+      docs = searchLocked(all, q, [d => d.title, d => d.tags, d => d.content])
+        .slice(start, start + parseInt(limit))
+        .map(({ content, ...doc }) => doc); // full content is too heavy for a list
     } else {
       docs = await OrgDocument.find(query)
         .sort({ createdAt: -1 })
@@ -1201,12 +1193,7 @@ export const getOrgDoc = async (req: Request, res: Response): Promise<void> => {
     const doc = org && await OrgDocument.findOne({ _id: req.params.id, ...accessFilter, organizationId: org._id }).lean();
     if (!doc) { res.status(404).json({ error: 'Document not found or access denied.' }); return; }
 
-    const decryptedDoc = {
-      ...doc,
-      content: doc.content ? decryptText(doc.content) : doc.content,
-    };
-
-    res.status(200).json({ doc: decryptedDoc });
+    res.status(200).json({ doc });
   } catch (error: any) {
     res.status(500).json({ error: 'Failed to fetch org document.' });
   }
@@ -1228,7 +1215,7 @@ export const createOrgDoc = async (req: Request, res: Response): Promise<void> =
 
     const doc = await OrgDocument.create({
       title: title.trim(),
-      content: encryptText(content.trim()),
+      content: content.trim(),
       department: department?.toLowerCase() || 'general',
       accessLevel: accessLevel || 'public',
       tags: Array.isArray(tags) ? tags.map((t: string) => t.toLowerCase().trim()) : [],
@@ -1279,7 +1266,7 @@ export const updateOrgDoc = async (req: Request, res: Response): Promise<void> =
       { _id: req.params.id, createdBy: userId },
       {
         ...(title && { title: title.trim() }),
-        ...(content && { content: encryptText(content.trim()) }),
+        ...(content && { content: content.trim() }),
         ...(department && { department: department.toLowerCase() }),
         ...(accessLevel && { accessLevel }),
         ...(tags && { tags: tags.map((t: string) => t.toLowerCase().trim()) }),
@@ -1304,8 +1291,10 @@ export const deleteOrgDoc = async (req: Request, res: Response): Promise<void> =
     const user = await User.findById(userId);
     const userRole = (user as any)?.role || 'employee';
 
-    const filter = userRole === 'admin'
-      ? { _id: req.params.id }
+    const { resolveUserOrg } = await import('../utils/orgResolver');
+    const org = user && await resolveUserOrg(user);
+    const filter = userRole === 'admin' && org
+      ? { _id: req.params.id, organizationId: org._id }
       : { _id: req.params.id, createdBy: userId };
 
     const doc = await OrgDocument.findOneAndDelete(filter);
@@ -1329,15 +1318,12 @@ export const getConversationContext = async (req: Request, res: Response): Promi
     const userId = (req.user as any)?._id;
 
     // Verify this user is in the conversation
-    const conv = await Conversation.findOne({ _id: conversationId, users: userId });
-    if (!conv) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
-    }
+    const conv = await chatAidaMayRead(conversationId, userId);
+    if (!conv) { res.status(403).json(AIDA_OFF); return; }
 
     // Get caller + recipient profiles for context
     const caller = await User.findById(userId).select('full_name organization org_role org_industry').lean();
-    const recipientId = (conv as any).users?.find((u: any) => String(u) !== String(userId));
+    const recipientId = (conv as any).users?.map((u: any) => u._id).find((u: any) => String(u) !== String(userId));
     const recipient = recipientId
       ? await User.findById(recipientId).select('full_name organization org_role org_industry').lean()
       : null;
@@ -1541,7 +1527,8 @@ export const getAidaWritingSuggestions = async (req: Request, res: Response): Pr
       return;
     }
 
-    const conv = await Conversation.findById(conversationId).populate('users', 'full_name org_role');
+    const conv = await chatAidaMayRead(conversationId, userId);
+    if (!conv) { res.status(403).json(AIDA_OFF); return; }
     const recipient = conv?.users?.find((u: any) => String(u._id) !== String(userId));
     const recipientName = (recipient as any)?.full_name || 'them';
 
@@ -1670,11 +1657,8 @@ export const aidaDraft = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const conv = await Conversation.findById(conversationId).populate('users', 'full_name username org_role');
-    if (!conv) {
-      res.status(404).json({ message: 'Conversation not found' });
-      return;
-    }
+    const conv = await chatAidaMayRead(conversationId, userId);
+    if (!conv) { res.status(403).json(AIDA_OFF); return; }
 
     const me = await User.findById(userId).select('full_name username');
     const myName = me?.full_name || me?.username || 'me';
@@ -1728,7 +1712,7 @@ export const aidaDraft = async (req: Request, res: Response): Promise<void> => {
     const meetingContext = meetings
       .map((m: any) => {
         const when = m.endedAt ? new Date(m.endedAt).toLocaleDateString() : '';
-        const body = (decryptText(m.summary) || decryptText(m.transcriptRaw) || '').slice(0, 1200);
+        const body = (m.summary || m.transcriptRaw || '').slice(0, 1200);
         return `Meeting "${m.title}"${when ? ` (${when})` : ''}:\n${body}`;
       })
       .join('\n\n');

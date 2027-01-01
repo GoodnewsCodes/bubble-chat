@@ -2,7 +2,11 @@ import { Request, Response } from 'express';
 import { Message } from '../models/messages';
 import { Conversation } from '../models/conversations';
 import { Device } from '../models/device';
-import { uploadToFilebase, getSignedMediaUrl, streamS3Object } from '../utils/filebase';
+import { User } from '../models/users';
+import { uploadToFilebase, getSignedMediaUrl, streamS3Object, canOpenFile, downloadS3ObjectToTempFile } from '../utils/filebase';
+import { signFileUrl, acceptFileUrl } from '../utils/fileLock';
+import { openForAida, openAttachmentFile } from '../utils/aidaKey';
+import { WorkspaceFile } from '../models/workspaceFile';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -41,7 +45,6 @@ export const countUnreadForUser = async (
     is_announcement: { $ne: true },
   };
   if (isGroupChat) {
-    const { User } = await import('../models/users');
     const botUsers = await User.find({ is_bot: true }).select('_id').lean();
     if (botUsers.length) query.sender = { $ne: userId, $nin: botUsers.map(b => b._id) };
   }
@@ -69,6 +72,9 @@ const formatSender = async (u: any) => {
   };
 };
 
+/** End-to-end encrypted: the text is only in the per-device envelopes. The stored flag was always true. */
+const isSealed = (m: any): boolean => Array.isArray(m.envelopes) && m.envelopes.length > 0;
+
 export const formatMessage = async (m: any) => ({
   _id: m._id,       // always include _id for frontend compatibility
   id: m._id,
@@ -78,7 +84,7 @@ export const formatMessage = async (m: any) => ({
   message_type: m.message_type || 'text',
   parent_message: m.parent_message ? {
     id: m.parent_message._id,
-    content: m.parent_message.is_encrypted ? '🔒 Encrypted message' : (m.parent_message.content || '[Media]'),
+    content: isSealed(m.parent_message) ? '🔒 Encrypted message' : (m.parent_message.content || '[Media]'),
     sender: m.parent_message.sender ? {
       full_name: m.parent_message.sender.full_name,
       uniqueTag: m.parent_message.sender.uniqueTag,
@@ -86,7 +92,7 @@ export const formatMessage = async (m: any) => ({
   } : null,
   is_forwarded: m.is_forwarded ?? false,
   is_announcement: m.is_announcement ?? false,
-  is_encrypted: true,
+  is_encrypted: isSealed(m),
   crypto_version: m.crypto_version ?? 0,
   client_id: m.client_id || null,
   clientId: m.client_id || null,
@@ -97,7 +103,7 @@ export const formatMessage = async (m: any) => ({
   epoch: m.epoch ?? null,
 
   // Media & Metadata
-  mediaUrl: m.mediaUrl || null,
+  mediaUrl: signFileUrl(m.mediaUrl) || null,
   mediaType: m.mediaType || null,
   fileSize: m.fileSize || null,
   media_metadata: m.media_metadata || null,
@@ -220,6 +226,89 @@ const transcribeVoiceNoteAsync = async (
   }
 };
 
+/** Once most people have updated, readable messages are refused so old apps can't leak them. */
+const mustBeLocked = () => process.env.REQUIRE_LOCKED_MESSAGES === 'true';
+const PLEASE_UPDATE = { code: 'UPDATE_REQUIRED', message: 'Please update BubbleSpace to send messages here.' };
+
+const isChatWithBot = async (convo: any): Promise<boolean> =>
+  !convo.isGroupChat && !!(await User.exists({ _id: { $in: convo.users }, is_bot: true }));
+
+type Problem = { status: number; body: Record<string, unknown> } | null;
+
+/** Is every device that should read this message addressed, and nobody else? */
+const checkEnvelopes = async (convo: any, senderId: string, body: any, envelopes: any[]): Promise<Problem> => {
+  const { ciphertext, crypto_version, senderDeviceId, aidaSwitch } = body;
+  const refuse = (status: number, reply: Record<string, unknown>): Problem => ({ status, body: reply });
+  if ((ciphertext !== undefined && typeof ciphertext !== 'string') || (ciphertext?.length || 0) > 256 || envelopes.length > 1000) {
+    return refuse(400, { message: 'Invalid encrypted message payload' });
+  }
+
+  // Aida may only be addressed in a group where an admin switched her on, or by the message
+  // that switches her on, which the caller has checked.
+  const brainDevices = await Device.find({ isBrain: true, revokedAt: null }).select('userId deviceId').lean();
+  const brainKeys = new Set(brainDevices.map(d => `${d.userId}:${d.deviceId}`));
+  const isBrain = (e: any) => brainKeys.has(`${e?.recipientUserId}:${e?.recipientDeviceId}`);
+  const others = Array.isArray(body.keyEnvelopes) ? body.keyEnvelopes : [];
+  if ([...envelopes, ...others].some(isBrain) && (!convo.isGroupChat || !(convo.brainOptIn || aidaSwitch === 'on'))) {
+    return refuse(403, { code: 'BRAIN_NOT_ALLOWED' });
+  }
+
+  const memberIds = new Set(convo.users.map((u: any) => String(u)));
+  const uniqueRecipients = new Set<string>();
+  const validTypes = new Set(['sealed', 'prekey', 'message', 'group']);
+  for (const envelope of envelopes) {
+    if (!envelope || !validTypes.has(envelope.type) || typeof envelope.body !== 'string' || envelope.body.length > 64_000 ||
+      !envelope.recipientUserId || !envelope.recipientDeviceId || !(memberIds.has(String(envelope.recipientUserId)) || isBrain(envelope))) {
+      return refuse(400, { message: 'Invalid encrypted envelope' });
+    }
+    uniqueRecipients.add(`${envelope.recipientUserId}:${envelope.recipientDeviceId}`);
+  }
+  if (uniqueRecipients.size !== envelopes.length) return refuse(400, { message: 'Duplicate encrypted envelope' });
+
+  // Check device consistency for Signal v4 messages
+  if (Number(crypto_version) === 4) {
+    const activeDevices = await Device.find({
+      userId: { $in: convo.users },
+      isBrain: { $ne: true },
+      $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
+    }).select('userId deviceId').lean();
+    const want = new Set(activeDevices.map(d => `${d.userId}:${d.deviceId}`));
+    if (senderDeviceId) want.delete(`${senderId}:${senderDeviceId}`);
+    const missing = [...want].filter(k => !uniqueRecipients.has(k));
+    const extra = [...uniqueRecipients].filter(k => !want.has(k) && !brainKeys.has(k));
+    if (missing.length || extra.length) return refuse(409, { code: 'DEVICE_MISMATCH', missing, extra });
+    return null;
+  }
+
+  // Confirm each named device belongs to declared member and is unrevoked
+  const known = await Promise.all(envelopes.map((envelope: any) => Device.exists({
+    userId: new mongoose.Types.ObjectId(String(envelope.recipientUserId)),
+    deviceId: String(envelope.recipientDeviceId),
+    $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
+  })));
+  if (known.some(exists => !exists)) {
+    return refuse(400, { message: 'An encrypted recipient device is unavailable; refresh and try again' });
+  }
+  return null;
+};
+
+/**
+ * A group admin switching Aida on or off. She has to be able to open the message that switches her
+ * on: that is the proof it came from an admin's own device and not from an edited database.
+ */
+const checkAidaSwitch = (convo: any, senderId: string, body: any, envelopes: any[], isE2EE: boolean): Problem => {
+  if (body.aidaSwitch !== 'on' && body.aidaSwitch !== 'off') return null;
+  if (!isE2EE || !convo.isGroupChat || String(convo.groupAdmin) !== senderId) {
+    return { status: 403, body: { message: 'Only the group admin can do this.' } };
+  }
+  if (body.aidaSwitch === 'off') return null;
+  const opened = openForAida({ envelopes });
+  if (opened?.kind !== 'aida' || opened.on !== true || opened.chatId !== String(convo._id)) {
+    return { status: 400, body: { message: 'Aida could not be switched on. Please try again.' } };
+  }
+  return null;
+};
+
 export const sendMessage = async (req: AuthRequest, res: Response): Promise<void> => {
   let { content, chatId, message_type, mediaUrl, mediaType, parent_message, fileSize, media_metadata, is_encrypted, crypto_version, ciphertext, envelopes, location, mentions, media_duration, clientId, senderDeviceId, epoch, keyEnvelopes } = req.body;
 
@@ -284,6 +373,15 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
     }
   }
 
+  // Set by us after an upload; otherwise it came from the app, for example when forwarding a photo.
+  if (!req.file && mediaUrl) {
+    mediaUrl = acceptFileUrl(String(mediaUrl));
+    if (!mediaUrl) {
+      res.status(400).json({ message: 'This file link has expired. Reopen the chat and try again.' });
+      return;
+    }
+  }
+
   // Accept crypto_version 2 (web ECDH-P256/AES-GCM), 3 (mobile NaCl X25519), and 4 (Signal Protocol Double Ratchet).
   const isE2EE = is_encrypted === true && (Number(crypto_version) >= 2 && Number(crypto_version) <= 4) && Array.isArray(envelopes) && envelopes.length > 0;
   if ((!content && !mediaUrl && !isE2EE) || !chatId) {
@@ -311,67 +409,16 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    if (!isE2EE && mustBeLocked() && !(await isChatWithBot(convo))) {
+      res.status(426).json(PLEASE_UPDATE);
+      return;
+    }
+
     if (isE2EE) {
-      if (typeof ciphertext !== 'string' || ciphertext.length > 256 || envelopes.length > 1000) {
-        res.status(400).json({ message: 'Invalid encrypted message payload' });
+      const problem = checkAidaSwitch(convo, String(req.user._id), req.body, envelopes, isE2EE) || await checkEnvelopes(convo, String(req.user._id), req.body, envelopes);
+      if (problem) {
+        res.status(problem.status).json(problem.body);
         return;
-      }
-
-      // Check brain opt-in boundary
-      const brainDevices = await Device.find({ isBrain: true, revokedAt: null }).select('userId deviceId').lean();
-      const brainKeys = new Set(brainDevices.map(d => `${d.userId}:${d.deviceId}`));
-      const allEnvs = [...(envelopes || []), ...(Array.isArray(keyEnvelopes) ? keyEnvelopes : [])];
-      const toBrain = allEnvs.some((e: any) => brainKeys.has(`${e.recipientUserId}:${e.recipientDeviceId}`));
-      if (toBrain && (!convo.isGroupChat || !convo.brainOptIn)) {
-        res.status(403).json({ code: 'BRAIN_NOT_ALLOWED' });
-        return;
-      }
-
-      const memberIds = new Set(convo.users.map((u: any) => String(u)));
-      const uniqueRecipients = new Set<string>();
-      const validTypes = new Set(['sealed', 'prekey', 'message', 'group']);
-      for (const envelope of envelopes) {
-        if (!envelope || !validTypes.has(envelope.type) || typeof envelope.body !== 'string' || envelope.body.length > 64_000 ||
-          !envelope.recipientUserId || !envelope.recipientDeviceId || !memberIds.has(String(envelope.recipientUserId))) {
-          res.status(400).json({ message: 'Invalid encrypted envelope' });
-          return;
-        }
-        uniqueRecipients.add(`${envelope.recipientUserId}:${envelope.recipientDeviceId}`);
-      }
-      if (uniqueRecipients.size !== envelopes.length) {
-        res.status(400).json({ message: 'Duplicate encrypted envelope' });
-        return;
-      }
-
-      // Check device consistency for Signal v4 messages
-      if (Number(crypto_version) === 4) {
-        const activeDevices = await Device.find({
-          userId: { $in: convo.users },
-          $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
-        }).select('userId deviceId').lean();
-
-        const want = new Set(activeDevices.map(d => `${d.userId}:${d.deviceId}`));
-        if (senderDeviceId) {
-          want.delete(`${req.user._id}:${senderDeviceId}`);
-        }
-        const got = new Set(envelopes.map((e: any) => `${e.recipientUserId}:${e.recipientDeviceId}`));
-        const missing = Array.from(want).filter(k => !got.has(k));
-        const extra = Array.from(got).filter(k => !want.has(String(k)));
-        if (missing.length || extra.length) {
-          res.status(409).json({ code: 'DEVICE_MISMATCH', missing, extra });
-          return;
-        }
-      } else {
-        // Confirm each named device belongs to declared member and is unrevoked
-        const deviceChecks = await Promise.all(envelopes.map((envelope: any) => Device.exists({
-          userId: new mongoose.Types.ObjectId(String(envelope.recipientUserId)),
-          deviceId: String(envelope.recipientDeviceId),
-          $or: [{ revokedAt: { $exists: false } }, { revokedAt: null }],
-        })));
-        if (deviceChecks.some(exists => !exists)) {
-          res.status(400).json({ message: 'An encrypted recipient device is unavailable; refresh and try again' });
-          return;
-        }
       }
 
       // Never retain plaintext if an encrypted request happens to include it.
@@ -419,7 +466,7 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       parent_message,
       fileSize,
       media_metadata,
-      is_encrypted: true,
+      is_encrypted: isE2EE,
       crypto_version: isE2EE ? (Number(crypto_version) || 3) : 0,
       ciphertext: isE2EE ? ciphertext : undefined,
       envelopes: isE2EE ? envelopes : undefined,
@@ -436,6 +483,18 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
         path: 'parent_message',
         populate: { path: 'sender', select: 'full_name uniqueTag' }
       });
+
+    const { aidaSwitch } = req.body;
+    if (isE2EE && (aidaSwitch === 'on' || aidaSwitch === 'off')) {
+      await Conversation.updateOne({ _id: chatId }, { $set: { brainOptIn: aidaSwitch === 'on' } });
+      convo.brainOptIn = aidaSwitch === 'on';
+      const io = req.io || getIO();
+      for (const u of convo.users as any[]) io.to(String(u)).emit('aida_switched', { chatId: String(chatId), on: convo.brainOptIn });
+    }
+    // What Aida can read of this message: nothing, unless the group switched her on.
+    const forAida = convo.isGroupChat && convo.brainOptIn && !aidaSwitch
+      ? (isE2EE ? openForAida(newMessage) : { text: content || '', attachments: [] })
+      : null;
 
     const isSystem = newMessage.message_type === 'system' || newMessage.is_announcement === true;
 
@@ -467,6 +526,13 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       if (voiceTranscriptionPath) {
         transcribeVoiceNoteAsync(voiceTranscriptionPath, String(newMessage._id), String(chatId), convo.users as any[], io);
         voiceTranscriptionPath = undefined; // ownership handed to the async job
+      } else if (isE2EE && newMessage.message_type === 'voice' && mediaUrl && forAida?.attachments[0]) {
+        const pointer = forAida.attachments[0];
+        void (async () => {
+          const audioPath = await downloadS3ObjectToTempFile(mediaUrl);
+          await openAttachmentFile(audioPath, pointer);
+          await transcribeVoiceNoteAsync(audioPath, String(newMessage._id), String(chatId), convo.users as any[], io);
+        })().catch(err => console.error('[Voice STT] Could not open a voice note:', err?.message));
       }
 
       // First message into a DM that was previously hidden (empty colleague DM):
@@ -513,20 +579,8 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
             ? `${senderName} inside ${convo.chatName || 'Group Chat'}`
             : senderName;
 
-          let pushBody = '';
-          if (newMessage.is_encrypted) {
-            pushBody = '🔒 Encrypted message';
-          } else if (newMessage.message_type === 'text') {
-            pushBody = newMessage.content || 'Sent a message';
-          } else if (newMessage.message_type === 'image') {
-            pushBody = '🖼️ Sent an image';
-          } else if (newMessage.message_type === 'video') {
-            pushBody = '🎥 Sent a video';
-          } else if (newMessage.message_type === 'voice') {
-            pushBody = '🎵 Sent a voice note';
-          } else {
-            pushBody = '📁 Sent a file';
-          }
+          // Notifications pass through Google and Apple, so they never carry the message itself.
+          const pushBody = '🔒 Encrypted message';
 
           sendPushNotification(pushTargets, title, pushBody, {
             chatId: convo._id.toString(),
@@ -538,8 +592,8 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       console.error('[Push] Failed to compile push target information:', pushErr);
     }
 
-    // 🧠 Brain ingestion — fire-and-forget for group chats only
-    if (!isE2EE && convo.isGroupChat && content && content.trim().length >= 10) {
+    // 🧠 The brain only learns from groups where an admin switched Aida on.
+    if (forAida && forAida.text.trim().length >= 10) {
       setImmediate(() => {
         brainEventBus.emit('group_message_sent', {
           messageId: String(newMessage._id),
@@ -549,16 +603,17 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
       });
     }
 
-    // 🧠 Shared files in group chats also feed the brain
-    if (convo.isGroupChat && mediaUrl && ['file', 'voice', 'video', 'image'].includes(newMessage.message_type)) {
+    // 🧠 Shared files in those groups also feed the brain
+    if (forAida && mediaUrl && (!isE2EE || forAida.attachments[0]) && ['file', 'voice', 'video', 'image'].includes(newMessage.message_type)) {
       setImmediate(() => {
         brainEventBus.emit('chat_file_shared', {
           messageId: String(newMessage._id),
           chatId: String(chatId),
           senderId: String(req.user._id),
           mediaUrl,
-          mimeType: media_metadata?.mime_type || mediaType || newMessage.message_type,
-          caption: content || '',
+          mimeType: forAida.attachments[0]?.mime || media_metadata?.mime_type || mediaType || newMessage.message_type,
+          caption: forAida.text,
+          pointer: forAida.attachments[0],
         });
       });
     }
@@ -762,9 +817,24 @@ export const editMessage = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    if (Array.isArray(envelopes) && envelopes.length > 0) {
+      const convo = await Conversation.findById(msg.chat);
+      const problem = !convo
+        ? { status: 404, body: { message: 'Conversation not found' } }
+        : await checkEnvelopes(convo, String(req.user._id), { ...req.body, aidaSwitch: undefined }, envelopes);
+      if (problem) {
+        res.status(problem.status).json(problem.body);
+        return;
+      }
+    } else if (isSealed(msg) || mustBeLocked()) {
+      // An encrypted message must not become readable by being edited.
+      res.status(426).json(PLEASE_UPDATE);
+      return;
+    }
+
     const updateFields: any = {
-      content: msg.is_encrypted ? '' : (content || ''),
-      $push: { edit_history: { content: msg.is_encrypted ? '🔒 Encrypted message' : msg.content, editedAt: new Date() } }
+      content: Array.isArray(envelopes) && envelopes.length > 0 ? '' : (content || ''),
+      $push: { edit_history: { content: isSealed(msg) ? '🔒 Encrypted message' : msg.content, editedAt: new Date() } }
     };
     if (is_encrypted !== undefined) {
       updateFields.is_encrypted = is_encrypted;
@@ -809,7 +879,7 @@ export const reactToMessage = async (req: AuthRequest, res: Response): Promise<v
 
   try {
     const msg = await Message.findById(messageId);
-    if (!msg) { res.status(404).json({ message: 'Message not found' }); return; }
+    if (!msg || !(await Conversation.exists({ _id: msg.chat, users: userId }))) { res.status(404).json({ message: 'Message not found' }); return; }
 
     const existingReactionIndex = msg.reactions.findIndex(r => String(r.user) === String(userId));
 
@@ -989,7 +1059,7 @@ export const getChatMedia = async (req: AuthRequest, res: Response): Promise<voi
       _id: String(m._id),
       id: String(m._id),
       message_type: m.message_type,
-      mediaUrl: m.mediaUrl,
+      mediaUrl: signFileUrl(m.mediaUrl),
       mediaType: m.mediaType || m.message_type,
       fileSize: m.fileSize || null,
       media_metadata: m.media_metadata || null,
@@ -1052,6 +1122,10 @@ export const proxyMedia = async (req: AuthRequest, res: Response): Promise<void>
     // 206 partial responses — required by iOS AVPlayer.
     // `filename` makes this a real download (Content-Disposition: attachment) with the
     // file's original name, instead of the browser just opening it in a tab.
+    if (!canOpenFile(String(url))) {
+      res.status(403).json({ message: 'This file link is not valid or has expired.' });
+      return;
+    }
     await streamS3Object(url as string, res, typeof filename === 'string' ? filename : undefined, req.headers.range as string | undefined);
   } catch (error: any) {
     res.status(500).json({ message: error.message });
@@ -1091,6 +1165,20 @@ export const shareWorkspaceFile = async (req: AuthRequest, res: Response): Promi
   }
 
   try {
+    const me = String(req.user._id);
+    const [inChat, file] = await Promise.all([
+      Conversation.exists({ _id: chatId, users: req.user._id }),
+      WorkspaceFile.findById(workspaceFileId).select('uploadedBy sharedWith isPublic').lean(),
+    ]);
+    if (mustBeLocked() && content) {
+      res.status(426).json(PLEASE_UPDATE);
+      return;
+    }
+    const mine = file && (file.isPublic || String(file.uploadedBy) === me || (file.sharedWith || []).some((u: any) => String(u) === me));
+    if (!inChat || !mine) {
+      res.status(403).json({ message: 'You can only share your own files, in chats you belong to.' });
+      return;
+    }
     const newMessage = await Message.create({
       sender: req.user._id,
       chat: chatId,

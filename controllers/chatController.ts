@@ -3,6 +3,7 @@ import { Conversation } from '../models/conversations';
 import { User } from '../models/users';
 import { Message } from '../models/messages';
 import { getSignedMediaUrl } from '../utils/filebase';
+import { signFileUrl, acceptFileUrl } from '../utils/fileLock';
 import mongoose from 'mongoose';
 import { getIO } from '../utils/socket';
 
@@ -87,8 +88,9 @@ export const formatConversation = async (c: any, userId?: any) => {
   allowMembersToShareInvite: c.allowMembersToShareInvite ?? true,
   maxMembers: c.maxMembers ?? 0,
   transcriptPolicy: c.transcriptPolicy || 'save',
-  resources: c.resources || [],
+  resources: (c.resources || []).map((r: any) => ({ ...(r.toObject?.() ?? r), url: signFileUrl(r.url) })),
   isDefaultOrgChat: c.isDefaultOrgChat ?? false,
+  aidaCanRead: !!c.isGroupChat && !!c.brainOptIn,
 
   // User context
   mutedBy: c.mutedBy || [],
@@ -108,7 +110,7 @@ export const formatConversation = async (c: any, userId?: any) => {
     envelopes: Array.isArray(c.latestMessage.envelopes) ? c.latestMessage.envelopes : [],
     clientId: c.latestMessage.client_id || null,
     client_id: c.latestMessage.client_id || null,
-    mediaUrl: c.latestMessage.mediaUrl || null,
+    mediaUrl: signFileUrl(c.latestMessage.mediaUrl) || null,
     mediaType: c.latestMessage.mediaType || null,
     message_type: c.latestMessage.message_type || 'text',
     sender: c.latestMessage.sender ? {
@@ -288,24 +290,23 @@ export const fetchChats = async (req: AuthRequest, res: Response): Promise<void>
 
     // Ensure conversations with existing traffic have their newest actual message populated
     // rather than falling back to null or generic hello boilerplate.
+    const isGreeting = (text: any) => /^(hello|hey|hi|say hello!?)\s*([👋.,!?-]*)$/i.test(typeof text === 'string' ? text.trim() : '');
     const isHelloBoilerplate = (m: any) => {
       if (!m) return true;
       if (m.mediaUrl || m.message_type === 'call' || m.message_type === 'image' || m.message_type === 'voice' || m.message_type === 'file' || m.message_type === 'video') return false;
-      const txt = typeof m.content === 'string' ? m.content.trim() : '';
-      return /^(hello|hey|hi|say hello!?)\s*([👋.,!?-]*)$/i.test(txt);
+      return isGreeting(m.content);
     };
 
     await Promise.all(
       rawResults.map(async (c: any) => {
         if (!c.latestMessage || isHelloBoilerplate(c.latestMessage)) {
           try {
-            const newest = await Message.findOne({
-              chat: c._id,
-              deletedFor: { $ne: userObjectId },
-              content: { $not: /^(hello|hey|hi|say hello!?)\s*([👋.,!?-]*)$/i },
-            })
+            // Message text is locked in the database, so greetings are skipped here, not in the query.
+            const recent = await Message.find({ chat: c._id, deletedFor: { $ne: userObjectId } })
               .sort({ createdAt: -1 })
+              .limit(20)
               .populate('sender', 'full_name username avatar email uniqueTag is_bot');
+            const newest = recent.find(m => !isGreeting(m.content));
             if (newest) {
               (c as any).latestMessage = newest;
               Conversation.findByIdAndUpdate(c._id, { latestMessage: newest._id }).catch(() => {});
@@ -513,9 +514,15 @@ export const addToGroup = async (req: AuthRequest, res: Response): Promise<void>
 
   try {
     // Enforce the admin-configured member cap (maxMembers === 0 means unlimited).
-    const existing = await Conversation.findById(chatId).select('users maxMembers');
-    if (!existing) {
+    const existing = await Conversation.findById(chatId).select('users maxMembers groupAdmin isGroupChat allowMembersToShareInvite');
+    const me = String(req.user?._id);
+    // Without this, anyone signed in could add themselves to any group.
+    if (!existing || !existing.isGroupChat || !existing.users.some((u: any) => String(u) === me)) {
       res.status(404).json({ message: 'Conversation not found' });
+      return;
+    }
+    if (String(existing.groupAdmin) !== me && existing.allowMembersToShareInvite === false) {
+      res.status(403).json({ message: 'Only the group admin can add people to this group.' });
       return;
     }
     const cap = existing.maxMembers || 0;
@@ -627,6 +634,16 @@ export const removeFromGroup = async (req: AuthRequest, res: Response): Promise<
   const { chatId, userId } = req.body;
 
   try {
+    const me = String(req.user?._id);
+    const existing = await Conversation.findById(chatId).select('users groupAdmin isGroupChat');
+    if (!existing || !existing.isGroupChat || !existing.users.some((u: any) => String(u) === me)) {
+      res.status(404).json({ message: 'Conversation not found' });
+      return;
+    }
+    if (String(userId) !== me && String(existing.groupAdmin) !== me) {
+      res.status(403).json({ message: 'Only the group admin can remove other people.' });
+      return;
+    }
     const updated = await Conversation.findByIdAndUpdate(
       chatId,
       { $pull: { users: userId }, $inc: { epoch: 1, keyEpoch: 1 } },
@@ -1094,7 +1111,12 @@ export const updateGroupSettings = async (req: AuthRequest, res: Response): Prom
       updates.transcriptPolicy = transcriptPolicy;
     }
     if (resources !== undefined && Array.isArray(resources)) {
-      updates.resources = resources;
+      const checked = resources.map((r: any) => ({ ...r, url: r?.url ? acceptFileUrl(String(r.url)) : r?.url }));
+      if (checked.some((r: any) => r.url === null)) {
+        res.status(400).json({ message: 'A file link has expired. Reopen the chat and try again.' });
+        return;
+      }
+      updates.resources = checked;
     }
 
     const updated = await Conversation.findByIdAndUpdate(

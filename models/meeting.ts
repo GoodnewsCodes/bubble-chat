@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface IActionItem {
   _id?: mongoose.Types.ObjectId;
@@ -207,5 +208,19 @@ MeetingSchema.index(
   { roomId: 1 },
   { unique: true, partialFilterExpression: { status: 'live' } }
 );
+
+// Unreadable in the database without DATA_KEYS
+MeetingSchema.plugin(lockFields, {
+  paths: [
+    'title',
+    'agenda',
+    'transcriptRaw',
+    'transcriptChunks.text',
+    'summary',
+    'actionItems.text',
+    'filesShared.name',
+    'screenShares.label',
+  ],
+});
 
 export const Meeting = mongoose.model<IMeeting>('Meeting', MeetingSchema);

@@ -7,12 +7,10 @@ import { ingestToBrain, BrainSourceKind } from './brainIngest';
 import { extractTextFromFile } from './fileText';
 import { updateExpertiseRadar } from '../controllers/continuityController';
 import { logActivity } from '../controllers/activityLogController';
-import { getSignedMediaUrl } from './filebase';
+import { downloadS3ObjectToTempFile } from './filebase';
 import { transcribeAudio } from './whisperService';
-import * as crypto from 'crypto';
+import { openForAida, openAttachmentFile, AidaPointer } from './aidaKey';
 import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 
 /**
  * Central Brain Event Bus.
@@ -68,18 +66,16 @@ brainEventBus.on('group_message_sent', async (payload: { messageId: string; chat
     const { messageId, chatId, senderId } = payload;
 
     // Only ingest group chats that belong to an org
-    const chat = await Conversation.findById(chatId).select('organizationId chatName isGroupChat');
-    if (!chat || !chat.isGroupChat || !chat.organizationId) return;
+    const chat = await Conversation.findById(chatId).select('organizationId chatName isGroupChat brainOptIn');
+    if (!chat || !chat.isGroupChat || !chat.organizationId || !chat.brainOptIn) return;
 
     const org = await Organization.findById(chat.organizationId);
     if (!org) return;
 
     const message = await Message.findById(messageId).populate('sender', 'full_name username');
-    if (!message || !message.content) return;
-
-    // E2EE removed — group messages are plaintext, ingested directly. (Only group
-    // messages reach this listener; DMs are never ingested by the Brain.)
-    const messageText = message.content;
+    // Empty unless the sender's app addressed Aida too.
+    const messageText = message?.content || openForAida(message)?.text;
+    if (!message || !messageText) return;
     if (messageText.trim().length < 10) return;
 
     const senderName = (message.sender as any)?.full_name || (message.sender as any)?.username || 'User';
@@ -262,17 +258,18 @@ brainEventBus.on('chat_file_shared', async (payload: {
   mediaUrl: string;
   mimeType?: string;
   caption?: string;
+  pointer?: AidaPointer;
 }) => {
   try {
-    const { chatId, senderId, mediaUrl, mimeType, caption } = payload;
+    const { chatId, senderId, mediaUrl, mimeType, caption, pointer } = payload;
 
-    const chat = await Conversation.findById(chatId).select('organizationId chatName isGroupChat');
-    if (!chat || !chat.isGroupChat || !chat.organizationId) return;
+    const chat = await Conversation.findById(chatId).select('organizationId chatName isGroupChat brainOptIn');
+    if (!chat || !chat.isGroupChat || !chat.organizationId || !chat.brainOptIn) return;
 
     const org = await Organization.findById(chat.organizationId);
     if (!org) return;
 
-    const lowerUrl = mediaUrl.toLowerCase().split('?')[0];
+    const lowerUrl = (pointer?.fileName || mediaUrl.split('?')[0]).toLowerCase();
     const isAudioVideo =
       (mimeType && (mimeType.startsWith('audio/') || mimeType.startsWith('video/'))) ||
       AUDIO_VIDEO_EXT.some((ext) => lowerUrl.endsWith(ext));
@@ -289,30 +286,24 @@ brainEventBus.on('chat_file_shared', async (payload: {
       return;
     }
 
-    const signedUrl = await getSignedMediaUrl(mediaUrl);
-    const res = await fetch(signedUrl);
-    if (!res.ok) return;
+    const tmpPath = await downloadS3ObjectToTempFile(mediaUrl);
 
     let extractedText = '';
     let title = chat.chatName ? `File in ${chat.chatName}` : 'Shared File';
 
-    if (isAudioVideo) {
-      const ext = path.extname(mediaUrl).split('?')[0] || '.bin';
-      const tmpPath = path.join(os.tmpdir(), `brain-${crypto.randomUUID()}${ext}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      fs.writeFileSync(tmpPath, buf);
-      try {
+    try {
+      if (pointer) await openAttachmentFile(tmpPath, pointer);
+      if (isAudioVideo) {
         extractedText = await transcribeAudio(tmpPath);
         title = `Voice/Video in ${chat.chatName}`;
-      } finally {
-        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      } else if (isDoc) {
+        extractedText = (await extractTextFromFile(fs.readFileSync(tmpPath), mimeType || '', lowerUrl)) || '';
+        title = `Document in ${chat.chatName}`;
+      } else {
+        extractedText = fs.readFileSync(tmpPath, 'utf8');
       }
-    } else if (isDoc) {
-      const buf = Buffer.from(await res.arrayBuffer());
-      extractedText = (await extractTextFromFile(buf, mimeType || '', lowerUrl)) || '';
-      title = `Document in ${chat.chatName}`;
-    } else {
-      extractedText = await res.text();
+    } finally {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
     }
 
     if (caption && caption.trim()) {
@@ -362,8 +353,12 @@ brainEventBus.on('qa_resolved', async (payload: { questionMessageId: string; rep
     const org = await Organization.findById(orgId);
     if (!org) return;
 
+    // The reply may be private. The question is the brain's own text.
+    const answer = reply.content || openForAida(reply)?.text;
+    if (!answer) return;
+
     const answererId = String((reply.sender as any)?._id || reply.sender);
-    const qaContent = `Question:\n${question.content}\n\nAnswer:\n${reply.content}`;
+    const qaContent = `Question:\n${question.content}\n\nAnswer:\n${answer}`;
     const namespace = org.pineconeNamespace || `org-${org._id}`;
 
     await ingestTextToOrg(

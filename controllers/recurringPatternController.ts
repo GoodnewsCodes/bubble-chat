@@ -5,6 +5,7 @@ import { RecurringPattern } from '../models/recurringPattern';
 import { User } from '../models/users';
 import { sendPushNotification } from '../utils/push';
 import { sendRecurringPatternEmail, emailAllowed } from '../utils/mailer';
+import { fingerprint } from '../utils/encryption';
 
 const THRESHOLD = 3;           // detections needed to trigger a notification
 const WINDOW_DAYS = 90;        // rolling window to look back in
@@ -22,6 +23,9 @@ function normalise(title: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+/** Titles are locked in the database, so patterns are matched by a fingerprint of the title. */
+const titleKey = (normalised: string) => fingerprint(normalised, 'pattern-title');
 
 /**
  * POST /api/v1/calendar/detect-patterns
@@ -73,7 +77,7 @@ export const detectAndNotifyPatterns = async (req: Request, res: Response) => {
       if (group.length < THRESHOLD) continue;
 
       // Check if we've already notified this user about this pattern
-      const existing = await RecurringPattern.findOne({ userId, normalisedTitle: key });
+      const existing = await RecurringPattern.findOne({ userId, normalisedTitle: { $in: [titleKey(key), key] } });
       if (existing) continue;   // already tracked — skip
 
       const example = group[0];
@@ -83,7 +87,7 @@ export const detectAndNotifyPatterns = async (req: Request, res: Response) => {
       const pattern = await RecurringPattern.create({
         organizationId: orgId,
         userId,
-        normalisedTitle: key,
+        normalisedTitle: titleKey(key),
         exampleTitle: example.title,
         eventType: example.eventType,
         occurrences: group.length,
@@ -122,16 +126,14 @@ export const detectAndNotifyPatterns = async (req: Request, res: Response) => {
     // from holiday events (before holidays were excluded above) so the junk
     // "Christmas Day ×4" cards stop resurfacing.
     try {
-      const holidayTitles = await CalendarEvent.distinct('title', {
-        organizationId: orgId,
-        eventType: 'holiday',
-      });
+      const holidays = await CalendarEvent.find({ organizationId: orgId, eventType: 'holiday' }).select('title').lean();
+      const holidayTitles = [...new Set(holidays.map(h => h.title))];
       if (holidayTitles.length) {
         const normalizedHolidays = holidayTitles.map((t: string) => normalise(t)).filter(Boolean);
         await RecurringPattern.deleteMany({
           userId,
           status: 'detected',
-          normalisedTitle: { $in: normalizedHolidays },
+          normalisedTitle: { $in: normalizedHolidays.flatMap(t => [titleKey(t), t]) },
         });
       }
     } catch (cleanupErr) {
@@ -172,19 +174,17 @@ export const confirmPattern = async (req: Request, res: Response) => {
 
     // Back-fill isRecurring on all matching events
     const since = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+    const candidates = await CalendarEvent.find({
+      organizationId: pattern.organizationId,
+      $or: [{ createdBy: userId }, { attendees: userId }],
+      startTime: { $gte: since },
+      status: { $ne: 'cancelled' },
+    }).select('title').lean();
+    const wanted = normalise(pattern.exampleTitle);
     await CalendarEvent.updateMany(
-      {
-        organizationId: pattern.organizationId,
-        $or: [{ createdBy: userId }, { attendees: userId }],
-        startTime: { $gte: since },
-        status: { $ne: 'cancelled' },
-      },
+      { _id: { $in: candidates.filter(e => normalise(e.title) === wanted).map(e => e._id) } },
       { $set: { isRecurring: true, recurrenceRule: 'FREQ=WEEKLY' } }
-    ).where({
-      // Only update events whose normalised title matches
-      // (Mongo doesn't support JS normalise inside query — we use a regex)
-      title: new RegExp(pattern.normalisedTitle.split(' ').filter(Boolean).join('|'), 'i'),
-    });
+    );
 
     return res.json({ success: true, pattern });
   } catch (err: any) {

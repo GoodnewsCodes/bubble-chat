@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
+import { fingerprint } from '../utils/encryption';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { OAuth2Client } from 'google-auth-library';
@@ -16,6 +17,9 @@ import { logActivity } from './activityLogController';
 import { SESSION_TTL_SECONDS, ACCESS_TOKEN_TTL, ACCESS_TOKEN_TTL_MS, MAX_SESSIONS, newSessionRecord, findValidSession } from '../utils/sessions';
 
 // ─── Token Helpers ────────────────────────────────────────────────────────────
+
+/** One-time codes are stored as fingerprints, so a copy of the database can't be used to sign in. */
+const codeFingerprint = (userId: unknown, code: unknown) => fingerprint(`${userId}:${String(code).trim()}`, 'one-time-code');
 
 // Signing with a hardcoded fallback secret would let anyone mint valid tokens;
 // refuse to sign/verify rather than silently degrade. envCheck enforces these at
@@ -257,7 +261,7 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       existing.onboardingStep = 'awaiting_otp';
       await existing.save();
 
-      await Otp.create({ userId: existing._id, otp, type: 'verification', expiresAt: otpExpires });
+      await Otp.create({ userId: existing._id, otp: codeFingerprint(existing._id, otp), type: 'verification', expiresAt: otpExpires });
 
       if (existing.email) {
         try {
@@ -386,7 +390,7 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    await Otp.create({ userId: newUser._id, otp, type: 'verification', expiresAt: otpExpires });
+    await Otp.create({ userId: newUser._id, otp: codeFingerprint(newUser._id, otp), type: 'verification', expiresAt: otpExpires });
 
     if (email) {
       try {
@@ -438,7 +442,7 @@ export const verifyOTP = async (req: Request, res: Response): Promise<void> => {
 
     const otpRecord = await Otp.findOne({
       userId: user._id,
-      otp: otp.toString(),
+      otp: codeFingerprint(user._id, otp),
       type: 'verification',
       isUsed: false,
       expiresAt: { $gt: new Date() },
@@ -496,7 +500,7 @@ export const resendOTP = async (req: Request, res: Response): Promise<void> => {
     const otp = generateOTP();
     const otpExpires = new Date(Date.now() + 10 * 60 * 1000);
 
-    await Otp.create({ userId: user._id, otp, type: 'verification', expiresAt: otpExpires });
+    await Otp.create({ userId: user._id, otp: codeFingerprint(user._id, otp), type: 'verification', expiresAt: otpExpires });
 
     if (user.email) {
       try {
@@ -554,7 +558,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       const otp = generateOTP();
       const otpExpires = new Date(Date.now() + 10 * 60 * 1000);
 
-      await Otp.create({ userId: user._id, otp, type: 'verification', expiresAt: otpExpires });
+      await Otp.create({ userId: user._id, otp: codeFingerprint(user._id, otp), type: 'verification', expiresAt: otpExpires });
 
       if (user.email) {
         try {
@@ -680,7 +684,7 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
     const otp = generateOTP();
     const otpExpires = new Date(Date.now() + 15 * 60 * 1000);
 
-    await Otp.create({ userId: user._id, otp, type: 'reset', expiresAt: otpExpires });
+    await Otp.create({ userId: user._id, otp: codeFingerprint(user._id, otp), type: 'reset', expiresAt: otpExpires });
 
     try {
       await sendPasswordResetEmail(user.email!, user.full_name || 'User', otp);
@@ -724,7 +728,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
 
     const otpRecord = await Otp.findOne({
       userId: user._id,
-      otp: otp.toString(),
+      otp: codeFingerprint(user._id, otp),
       type: 'reset',
       isUsed: false,
       expiresAt: { $gt: new Date() },

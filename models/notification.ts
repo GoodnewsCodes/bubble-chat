@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export type NotificationType =
   | 'new_message'
@@ -64,5 +65,8 @@ const NotificationSchema = new Schema<INotification>(
 // Composite index for efficient per-user queries
 NotificationSchema.index({ recipient: 1, createdAt: -1 });
 NotificationSchema.index({ recipient: 1, read: 1 });
+
+// Unreadable in the database without DATA_KEYS
+NotificationSchema.plugin(lockFields, { paths: ['title', 'body', 'data'] });
 
 export const Notification = mongoose.model<INotification>('Notification', NotificationSchema);

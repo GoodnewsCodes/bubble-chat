@@ -1,8 +1,10 @@
 import { Request, Response } from 'express';
+import path from 'path';
 import { WorkspaceFile } from '../models/workspaceFile';
 import { uploadToFilebase, getSignedMediaUrl, extractKeyFromUrl, streamS3Object, deleteFromFilebase } from '../utils/filebase';
 import { DeleteObjectCommand } from '@aws-sdk/client-s3';
-import { s3Client } from '../utils/filebase';
+import { signFileUrl } from '../utils/fileLock';
+import { searchLocked } from '../utils/lockedSearch';
 import * as fs from 'fs';
 import { logActivity } from './activityLogController';
 
@@ -33,7 +35,7 @@ const formatFile = (f: any) => ({
   id: f._id,
   name: f.name,
   originalName: f.originalName,
-  fileUrl: f.fileUrl,
+  fileUrl: signFileUrl(f.fileUrl),
   fileKey: f.fileKey,
   fileType: f.fileType,
   mimeType: f.mimeType,
@@ -78,7 +80,7 @@ export const uploadWorkspaceFile = async (req: AuthRequest, res: Response): Prom
     let originalName = name || 'Web Link';
 
     if (req.file) {
-      const fileKey = `workspace/${req.user._id}/${Date.now()}-${req.file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+      const fileKey = `workspace/${req.user._id}/${Date.now()}${path.extname(req.file.originalname).replace(/[^a-zA-Z0-9.]/g, '')}`;
       const stream = fs.createReadStream(req.file.path);
       const resData = await uploadToFilebase(stream, fileKey, req.file.mimetype);
       try { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch {}
@@ -182,13 +184,13 @@ export const listWorkspaceFiles = async (req: AuthRequest, res: Response): Promi
     if (workspace) query.workspace = workspace;
     if (type) query.fileType = type;
     if (source) query.source = source;
-    if (search) query.$text = { $search: search as string };
 
-    const files = await WorkspaceFile.find(query)
+    const found = await WorkspaceFile.find(query)
       .populate('uploadedBy', 'full_name avatar uniqueTag')
       .populate('sharedWith', 'full_name avatar uniqueTag')
       .populate('blockedUsers', 'full_name avatar uniqueTag')
       .sort({ createdAt: -1 });
+    const files = search ? searchLocked(found, String(search), [f => f.name, f => f.tags, f => f.description]) : found;
 
     // Also get distinct workspace names for sidebar
     const workspaces = await WorkspaceFile.distinct('workspace', { uploadedBy: req.user._id });
@@ -392,7 +394,11 @@ export const proxyWorkspaceFile = async (req: AuthRequest, res: Response): Promi
     const file = await WorkspaceFile.findById(req.params.fileId);
     if (!file) { res.status(404).json({ message: 'File not found' }); return; }
 
-    // Access check (skip if public)
+    // This address works without signing in, so it only opens files their owner made public.
+    // Everything else is opened through the signed fileUrl.
+    if (!file.isPublic && !req.user) {
+      res.status(403).json({ message: 'Access denied' }); return;
+    }
     if (!file.isPublic && req.user) {
       const userId = String(req.user._id);
       const isOwner = String(file.uploadedBy) === userId;

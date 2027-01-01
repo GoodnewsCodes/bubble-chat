@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface IBackup extends Document {
   userId: mongoose.Types.ObjectId;
@@ -14,5 +15,8 @@ const BackupSchema: Schema<IBackup> = new Schema(
   },
   { timestamps: true }
 );
+
+// Unreadable in the database without DATA_KEYS
+BackupSchema.plugin(lockFields, { paths: ['backupData'] });
 
 export const Backup = mongoose.model<IBackup>('Backup', BackupSchema);

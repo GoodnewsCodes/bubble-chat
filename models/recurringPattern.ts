@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 /**
  * Tracks a detected behavioural pattern (a title+eventType combo that appears
@@ -48,5 +49,8 @@ const RecurringPatternSchema = new Schema<IRecurringPattern>(
 
 // Compound unique: one pattern record per user+title combination
 RecurringPatternSchema.index({ userId: 1, normalisedTitle: 1 }, { unique: true });
+
+// Unreadable in the database without DATA_KEYS
+RecurringPatternSchema.plugin(lockFields, { paths: ['exampleTitle'] });
 
 export const RecurringPattern = mongoose.model<IRecurringPattern>('RecurringPattern', RecurringPatternSchema);

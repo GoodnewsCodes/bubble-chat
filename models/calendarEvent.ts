@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { lockFields } from '../db/lockedFields';
 
 export interface ICalendarActionItem {
   _id?: mongoose.Types.ObjectId;
@@ -135,5 +136,19 @@ CalendarEventSchema.index({ attendees: 1, startTime: 1 });
 CalendarEventSchema.index({ organizationId: 1, status: 1 });
 // Unenriched meetings queue
 CalendarEventSchema.index({ status: 1, brainEnriched: 1 });
+
+// Unreadable in the database without DATA_KEYS
+CalendarEventSchema.plugin(lockFields, {
+  paths: [
+    'title',
+    'description',
+    'agenda',
+    'transcriptRaw',
+    'transcriptChunks.text',
+    'summary',
+    'decisions',
+    'actionItems.text',
+  ],
+});
 
 export const CalendarEvent = mongoose.model<ICalendarEvent>('CalendarEvent', CalendarEventSchema);

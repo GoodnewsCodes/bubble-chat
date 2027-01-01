@@ -54,7 +54,8 @@ describe('speech from a call', () => {
     expect(received).toContain('Ada Founder, Ben Backend');
     const [chunk] = (await Meeting.findById(m._id)).transcriptChunks;
     expect(chunk).toMatchObject({ speaker: 'Ben Backend', speakerId: String(ben._id), timestamp: 5000 });
-    expect(enc.isEncrypted(chunk.text)).toBe(true);
+    const stored: any = await mongoose.connection.db!.collection('meetings').findOne({ _id: m._id });
+    expect(enc.isLocked(stored.transcriptChunks[0].text)).toBe(true);
   });
 
   it('refuses people who are not in the meeting, and still deletes their audio', async () => {
@@ -74,11 +75,11 @@ describe('speech from a call', () => {
 describe('post-call AI queue', () => {
   it('orders speech by when it was said and processes a meeting only once', async () => {
     const m = await newMeeting({ status: 'ended', endedAt: new Date(Date.now() - 60000), aiStatus: 'pending', aiOptions: { userId: String(ada._id), saveToStorage: false, sendEmail: false },
-      transcriptChunks: [{ speaker: 'Ben', text: enc.encryptText('Second.'), timestamp: 2 }, { speaker: 'Ada', text: enc.encryptText('First.'), timestamp: 1 }] });
+      transcriptChunks: [{ speaker: 'Ben', text: 'Second.', timestamp: 2 }, { speaker: 'Ada', text: 'First.', timestamp: 1 }] });
     const results = await Promise.all([1, 2, 3].map(() => ctl.processMeetingAI(String(m._id))));
     expect(results.filter(Boolean)).toHaveLength(1);
     const saved = await Meeting.findById(m._id);
-    expect(enc.decryptText(saved.transcriptRaw)).toBe('Ada: First.\nBen: Second.');
+    expect(saved.transcriptRaw).toBe('Ada: First.\nBen: Second.');
     expect(saved.aiStatus).toBe('done');
     expect(await ctl.processPendingMeetings()).toBe(0);
   });

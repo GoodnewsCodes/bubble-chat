@@ -1,4 +1,5 @@
 import { Pinecone, PineconeRecord, RecordMetadata } from '@pinecone-database/pinecone';
+import { lockValue, unlockValue } from './encryption';
 
 let pineconeClient: Pinecone | null = null;
 
@@ -14,7 +15,7 @@ export const hasPinecone = (): boolean => {
     return !!(key && key !== 'your_pinecone_api_key_here');
 };
 
-const getIndex = (namespace?: string) => {
+export const getIndex = (namespace?: string) => {
     const pc = getPinecone();
     if (!pc) return null;
     const indexName = process.env.PINECONE_INDEX || 'bubble-org-knowledge';
@@ -28,6 +29,16 @@ export interface PineconeVector {
     metadata?: Record<string, any>;
 }
 
+// The text of each piece is locked before it leaves for Pinecone. The numbers used for searching
+// can't be: they still give away roughly what a piece is about.
+export const TEXT_FIELDS = ['title', 'chunk'];
+const mapText = (metadata: Record<string, any>, fn: (v: any, label: string) => any): Record<string, any> => ({
+    ...metadata,
+    ...Object.fromEntries(TEXT_FIELDS.filter(f => metadata[f]).map(f => [f, fn(metadata[f], `Vector.${f}`)])),
+});
+const lockText = (metadata: Record<string, any>) => mapText(metadata, lockValue);
+const unlockText = (metadata: Record<string, any>) => mapText(metadata, unlockValue);
+
 /**
  * Upsert vectors into Pinecone
  */
@@ -38,7 +49,7 @@ export const upsertVectors = async (vectors: PineconeVector[], namespace?: strin
         const records: PineconeRecord<RecordMetadata>[] = vectors.map(v => ({
             id: v.id,
             values: v.values,
-            metadata: v.metadata,
+            metadata: v.metadata && lockText(v.metadata),
         }));
         await index.upsert({ records });
         return true;
@@ -82,7 +93,7 @@ export const queryVectors = async (
         return (res.matches || []).map((m) => ({
             id: m.id,
             score: m.score ?? 0,
-            metadata: m.metadata as Record<string, any>,
+            metadata: m.metadata && unlockText(m.metadata),
         }));
     } catch (err) {
         console.error('[Pinecone] Query error:', err);

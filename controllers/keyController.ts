@@ -7,7 +7,14 @@ import { OneTimeKyberPreKey } from '../models/oneTimeKyberPreKey';
 import { SenderKeyDistribution } from '../models/senderKeyDistribution';
 import { KeyBackup } from '../models/keyBackup';
 import { Conversation } from '../models/conversations';
+import { User } from '../models/users';
+import { getAidaBotUser } from './aidaController';
 import { getIO } from '../utils/socket';
+import { AIDA_DEVICE_ID, publishAidaKey } from '../utils/aidaKey';
+import { uploadToFilebase, deleteFromFilebase } from '../utils/filebase';
+import { signFileUrl } from '../utils/fileLock';
+import { allKeyIds, fingerprint } from '../utils/encryption';
+import * as fs from 'fs';
 
 export interface AuthRequest extends Request {
   user?: any;
@@ -48,6 +55,12 @@ export const registerDevice = async (req: AuthRequest, res: Response): Promise<v
       res.status(400).json({ message: 'deviceId, registrationId, identityKey and a signed prekey are required' });
       return;
     }
+
+    if (deviceId === AIDA_DEVICE_ID) { res.status(400).json({ message: 'Invalid deviceId' }); return; }
+    const before = await Device.findOne({ userId, deviceId }).select('identityKey revokedAt').lean();
+    // An iPhone keeps its device id when the app is deleted and installed again, but not its keys.
+    const resetKeys = !!before && before.identityKey !== identityKey;
+    const isNew = !before || !!before.revokedAt || resetKeys;
 
     // Housekeeping: Cap each user at 5 active devices. Browsers come and go (cleared data, a new
     // laptop), and one that can't register can never read a message, so the browser unused for
@@ -98,6 +111,11 @@ export const registerDevice = async (req: AuthRequest, res: Response): Promise<v
       signature: isWebEcdh ? 'web-ecdh-v1' : 'mobile-nacl-v1',
     };
 
+    // Messages started with one of the old one-time keys could never be opened.
+    if (resetKeys) {
+      await Promise.all([OneTimePreKey.deleteMany({ userId, deviceId }), OneTimeKyberPreKey.deleteMany({ userId, deviceId })]);
+    }
+
     const device = await Device.findOneAndUpdate(
       { userId, deviceId },
       {
@@ -136,6 +154,10 @@ export const registerDevice = async (req: AuthRequest, res: Response): Promise<v
       await insertOneTimePreKeys(userId, deviceId, oneTimePreKeys);
     }
 
+    if (isNew) {
+      // Their other devices show it, in case it wasn't them.
+      try { (req.io || getIO()).to(String(userId)).emit('devices_changed', { userId: String(userId) }); } catch { /* sockets are on the other server */ }
+    }
     res.status(201).json({ message: 'Device registered', deviceId: device.deviceId });
   } catch (error: any) {
     if (error?.code === 11000) { res.status(409).json({ message: 'Device already registered' }); return; }
@@ -180,11 +202,26 @@ export const revokeDevice = async (req: AuthRequest, res: Response): Promise<voi
       const peerIds = [...new Set(convos.flatMap(c => (c.users || []).map((u: any) => String(u))))];
       const io = req.io || getIO();
       for (const peerId of peerIds) {
-        io.to(`user:${peerId}`).emit('devices_changed', { userId: String(userId), revokedDeviceId: deviceId });
+        io.to(peerId).emit('devices_changed', { userId: String(userId), revokedDeviceId: deviceId });
       }
     } catch {}
 
     res.status(200).json({ message: 'Device revoked' });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+/** GET /keys/aida — where to address messages in groups that switched Aida on. */
+export const getAidaKey = async (_req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const bot = await getAidaBotUser();
+    const identityKey = await publishAidaKey(bot._id);
+    if (!identityKey) {
+      res.status(503).json({ code: 'AIDA_UNCONFIGURED', message: 'Aida can’t be switched on in groups on this server yet.' });
+      return;
+    }
+    res.status(200).json({ userId: String(bot._id), deviceId: AIDA_DEVICE_ID, identityKey });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
   }
@@ -371,48 +408,75 @@ export const getSenderKeys = async (req: AuthRequest, res: Response): Promise<vo
   }
 };
 
-// ─── Encrypted full-account backup (SVR-style) ─────────────────────────────────
+// ─── Encrypted message history, opened with a recovery code ───────────────────
+//
+// The code is made and kept by the person and never sent here. Their device derives two unrelated
+// values from it: the key that locks the backup, which stays on the device, and a verifier, which
+// only proves they have the code. We store a fingerprint of the verifier.
 
-/** POST /keys/backup — store/replace the CALLER's encrypted backup. */
+const MAX_BACKUP_BYTES = 200 * 1024 * 1024;
+const verifierFingerprint = (userId: unknown, verifier: unknown) => fingerprint(`${userId}:${verifier}`, 'recovery-verifier');
+
+/** POST /keys/backup — multipart: file, verifier, version, replace. */
 export const putBackup = async (req: AuthRequest, res: Response): Promise<void> => {
+  const file = req.file;
   try {
     const userId = req.user._id;
-    const { blob, blobUrl, version, sizeBytes, kdfParams, svrVerifier } = req.body || {};
-    if ((!blob && !blobUrl) || !kdfParams?.salt || !svrVerifier) {
-      res.status(400).json({ message: 'A blob (or blobUrl), kdfParams.salt and svrVerifier are required' });
+    const { verifier } = req.body || {};
+    const version = Number(req.body?.version);
+    const replace = req.body?.replace === 'true'; // a new code was made: the old backup goes
+    if (!file || typeof verifier !== 'string' || verifier.length < 32 || !Number.isInteger(version) || version < 1) {
+      res.status(400).json({ message: 'file, verifier and version are required' });
       return;
     }
-    await KeyBackup.findOneAndUpdate(
-      { userId },
-      {
-        userId,
-        ...(blobUrl ? { blobUrl, blob: undefined } : { blob, blobUrl: undefined }),
-        version: Number.isInteger(version) ? version : 1,
-        sizeBytes,
-        kdfParams,
-        svrVerifier,
-        attemptCount: 0,      // a fresh backup resets brute-force state
-        lockedUntil: undefined,
-      },
-      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
-    );
-    res.status(201).json({ message: 'Backup stored', version });
+    if (file.size > MAX_BACKUP_BYTES) {
+      res.status(413).json({ message: 'This backup is too large.' });
+      return;
+    }
+    const old = await KeyBackup.findOne({ userId }).lean();
+    if (old && !replace && !verifierMatches(old.svrVerifier, userId, verifier)) {
+      res.status(409).json({ code: 'CODE_CHANGED', message: 'Your recovery code was changed on another device.' });
+      return;
+    }
+    // Two devices share one backup. Whoever is behind merges the newer one first.
+    const next = (old?.version || 0) + 1;
+    if (version !== next) {
+      res.status(409).json({ code: 'STALE_BACKUP', version: old?.version || 0 });
+      return;
+    }
+    const stored = await uploadToFilebase(fs.createReadStream(file.path), `backups/${userId}/${Date.now()}`, 'application/octet-stream');
+    const values = { blobUrl: stored.url, version, sizeBytes: file.size, svrVerifier: verifierFingerprint(userId, verifier), attemptCount: 0 };
+    let saved;
+    try {
+      saved = old
+        ? await KeyBackup.findOneAndUpdate({ userId, version: old.version }, { $set: values, $unset: { lockedUntil: 1, blob: 1 } })
+        : await KeyBackup.create({ userId, ...values });
+    } catch (err: any) {
+      if (err?.code !== 11000) throw err;
+    }
+    if (!saved) {
+      await deleteFromFilebase(stored.url).catch(() => undefined);
+      res.status(409).json({ code: 'STALE_BACKUP', version: next });
+      return;
+    }
+    if (old?.blobUrl) await deleteFromFilebase(old.blobUrl).catch(err => console.error('[Backup] Old copy not removed:', err?.message));
+    res.status(201).json({ version });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
+  } finally {
+    if (file?.path) await fs.promises.unlink(file.path).catch(() => undefined);
   }
 };
 
-/** GET /keys/backup — metadata only (kdfParams + version); never returns the blob. */
+/** GET /keys/backup — whether there is one, and how new. */
 export const getBackupMeta = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const userId = req.user._id;
-    const backup = await KeyBackup.findOne({ userId }).lean();
-    if (!backup) { res.status(404).json({ message: 'No backup found' }); return; }
+    const backup = await KeyBackup.findOne({ userId: req.user._id }).lean();
+    if (!backup) { res.status(200).json({ exists: false, version: 0 }); return; }
     res.status(200).json({
       exists: true,
       version: backup.version,
       sizeBytes: backup.sizeBytes,
-      kdfParams: backup.kdfParams,
       updatedAt: backup.updatedAt,
       locked: !!(backup.lockedUntil && backup.lockedUntil > new Date()),
     });
@@ -421,48 +485,45 @@ export const getBackupMeta = async (req: AuthRequest, res: Response): Promise<vo
   }
 };
 
-/**
- * POST /keys/backup/restore — verify a PIN attempt and, on success, return the
- * encrypted blob for the CALLER to decrypt locally (this powers "log in on a new
- * device → everything comes back"). The `verifier` is derived client-side from
- * the recovery PIN; the server compares it in constant time and rate-limits
- * failures so the backup can't be brute-forced. A wrong PIN reveals nothing.
- */
+/** POST /keys/backup/restore — hands the locked backup to someone who has the code. */
 export const restoreBackup = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user._id;
     const { verifier } = req.body || {};
     if (!verifier) { res.status(400).json({ message: 'verifier is required' }); return; }
 
-    const backup = await KeyBackup.findOne({ userId }).select('+blob');
-    if (!backup) { res.status(404).json({ message: 'No backup found' }); return; }
-
-    if (backup.lockedUntil && backup.lockedUntil > new Date()) {
-      res.status(429).json({ message: 'Backup temporarily locked after too many attempts', lockedUntil: backup.lockedUntil });
+    // Count the try first, in one step, so many tries at once can't slip past the limit.
+    const now = new Date();
+    const backup = await KeyBackup.findOneAndUpdate(
+      { userId, $or: [{ lockedUntil: { $exists: false } }, { lockedUntil: null }, { lockedUntil: { $lte: now } }] },
+      { $inc: { attemptCount: 1 }, $unset: { lockedUntil: 1 } },
+      { returnDocument: 'after' }
+    );
+    if (!backup) {
+      const exists = await KeyBackup.exists({ userId });
+      res.status(exists ? 429 : 404).json({ message: exists ? 'Too many tries. Wait 15 minutes and try again.' : 'There is no backup for this account.' });
       return;
     }
-
-    const ok = timingSafeEqualStr(String(verifier), backup.svrVerifier);
-    if (!ok) {
-      backup.attemptCount = (backup.attemptCount || 0) + 1;
+    if (!verifierMatches(backup.svrVerifier, userId, verifier)) {
       if (backup.attemptCount >= BACKUP_MAX_ATTEMPTS) {
-        backup.lockedUntil = new Date(Date.now() + BACKUP_LOCK_MS);
-        backup.attemptCount = 0;
+        await KeyBackup.updateOne({ userId }, { $set: { lockedUntil: new Date(Date.now() + BACKUP_LOCK_MS), attemptCount: 0 } });
       }
-      await backup.save();
-      res.status(401).json({ message: 'Incorrect recovery PIN', attemptsLeft: Math.max(0, BACKUP_MAX_ATTEMPTS - backup.attemptCount) });
+      res.status(401).json({ message: 'That recovery code is not right.' });
       return;
     }
+    await KeyBackup.updateOne({ userId }, { $set: { attemptCount: 0 } });
+    res.status(200).json({ version: backup.version, blobUrl: signFileUrl(backup.blobUrl) });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
 
-    backup.attemptCount = 0;
-    backup.lockedUntil = undefined;
-    await backup.save();
-
-    res.status(200).json({
-      version: backup.version,
-      kdfParams: backup.kdfParams,
-      ...(backup.blobUrl ? { blobUrl: backup.blobUrl } : { blob: backup.blob }),
-    });
+/** DELETE /keys/backup — the person no longer wants one. */
+export const deleteBackup = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const backup = await KeyBackup.findOneAndDelete({ userId: req.user._id });
+    if (backup?.blobUrl) await deleteFromFilebase(backup.blobUrl);
+    res.status(200).json({ message: 'Backup deleted' });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
   }
@@ -488,6 +549,10 @@ async function insertOneTimePreKeys(
     return err?.result?.nInserted ?? err?.insertedDocs?.length ?? 0;
   }
 }
+
+/** Also accepts keys that were current when the backup was made. */
+const verifierMatches = (stored: string, userId: unknown, verifier: unknown): boolean =>
+  allKeyIds().some(id => timingSafeEqualStr(fingerprint(`${userId}:${verifier}`, 'recovery-verifier', id), stored));
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const ab = Buffer.from(a);
